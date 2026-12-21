@@ -4,16 +4,17 @@ from PyQt5.QtWidgets import (
     QWidget,
     QVBoxLayout,
     QHBoxLayout,
-    QPushButton,
-    QLabel,
+    QGridLayout,
     QStackedWidget,
+    QScrollArea,
+    QFrame,
+    QSizePolicy,
 )
-from PyQt5.QtGui import QCursor
-from PyQt5.QtCore import Qt
+from PyQt5.QtCore import Qt, QTimer
 
+import kiosk_theme as theme
 from checkingui import CheckinScreen
-from add_patient_screen import AddPatientScreen
-from edit_patient_screen import EditPatientScreen
+from patient_lookup_screen import PatientLookupScreen
 
 
 class MainMenuScreen(QWidget):
@@ -26,106 +27,129 @@ class MainMenuScreen(QWidget):
         self.init_ui()
 
     def init_ui(self):
-        self.setStyleSheet("background-color: #FFFFFF; border: none;")
-
-        layout = QVBoxLayout()
-        layout.setAlignment(Qt.AlignCenter)
-        layout.setSpacing(0)
-        layout.setContentsMargins(20, 10, 20, 10)
-
-        title = QLabel("Welcome to the Clinic")
+        title = theme.make_label("Welcome to the Clinic", "display")
         title.setAlignment(Qt.AlignCenter)
-        title.setStyleSheet("""
-            QLabel {
-                font-family: 'Segoe UI';
-                font-size: 34px;
-                font-weight: bold;
-                color: #0F172A;
-            }
-        """)
+        title.setWordWrap(True)
 
-        subtitle = QLabel("Choose an action:")
+        subtitle = theme.make_label("What would you like to do?", "subtitle", word_wrap=True)
         subtitle.setAlignment(Qt.AlignCenter)
-        subtitle.setStyleSheet("font-family: 'Segoe UI'; font-size: 16px; color: #64748B; margin-bottom: 18px;")
 
-        btn_start = QPushButton("Start Check-In")
-        btn_start.setFixedSize(310, 80)
-        btn_start.setCursor(QCursor(Qt.PointingHandCursor))
-        btn_start.setStyleSheet(self.primary_button_style())
+        btn_start = theme.make_button("Start Check-In", size="large")
         btn_start.clicked.connect(self.go_to_checkin)
 
-        btn_add_patient = QPushButton("Add New Patient")
-        btn_add_patient.setFixedSize(310, 72)
-        btn_add_patient.setCursor(QCursor(Qt.PointingHandCursor))
-        btn_add_patient.setStyleSheet(self.primary_button_style())
-        btn_add_patient.clicked.connect(self.go_to_add_patient)
+        btn_find_patient = theme.make_button("Find Patient / Print Card", size="large")
+        btn_find_patient.clicked.connect(self.go_to_find_patient)
 
-        btn_edit_patient = QPushButton("Edit Existing Patient")
-        btn_edit_patient.setFixedSize(310, 72)
-        btn_edit_patient.setCursor(QCursor(Qt.PointingHandCursor))
-        btn_edit_patient.setStyleSheet(self.primary_button_style())
-        btn_edit_patient.clicked.connect(self.go_to_edit_patient)
+        # Each action is a self-contained tile: the button with its description
+        # laid out *below* it (never overlapping, whatever the width).
+        self.action_tiles = [
+            self.action_tile(btn_start, "Scan a patient card or type an ID to check in."),
+            self.action_tile(btn_find_patient, "Search for a patient and print or reprint their card."),
+        ]
+        self.actions_grid = QGridLayout()
+        self.actions_grid.setHorizontalSpacing(theme.px(28))
+        self.actions_grid.setVerticalSpacing(theme.px(20))
+        self._columns = None
 
-        btn_start.setFixedSize(310, 72)
-
-        first_actions_row = QHBoxLayout()
-        first_actions_row.setSpacing(22)
-        first_actions_row.addWidget(btn_start, alignment=Qt.AlignCenter)
-        first_actions_row.addWidget(btn_add_patient, alignment=Qt.AlignCenter)
-
-        second_actions_row = QHBoxLayout()
-        second_actions_row.addStretch()
-        second_actions_row.addWidget(btn_edit_patient, alignment=Qt.AlignCenter)
-        second_actions_row.addStretch()
-
-        btn_exit_kiosk = QPushButton("Exit Kiosk")
-        btn_exit_kiosk.setFixedSize(310, 48)
-        btn_exit_kiosk.setCursor(QCursor(Qt.PointingHandCursor))
-        btn_exit_kiosk.setStyleSheet("""
-            QPushButton {
-                background-color: transparent;
-                color: #64748B;
-                border: 2px dashed #CBD5E1;
-                font-family: 'Segoe UI';
-                font-weight: bold;
-                font-size: 14px;
-                border-radius: 12px;
-            }
-            QPushButton:hover {
-                color: #0F172A;
-                border: 2px solid #94A3B8;
-                background-color: #F1F5F9;
-            }
-        """)
+        btn_exit_kiosk = theme.make_button("Exit Kiosk", variant="ghost", min_width=260)
         btn_exit_kiosk.clicked.connect(self.exit_kiosk_context)
 
-        layout.addStretch(1)
-        layout.addWidget(title)
-        layout.addWidget(subtitle)
-        layout.addSpacing(10)
-        layout.addLayout(first_actions_row)
-        layout.addSpacing(10)
-        layout.addLayout(second_actions_row)
-        layout.addSpacing(14)
-        layout.addWidget(btn_exit_kiosk, alignment=Qt.AlignCenter)
-        layout.addStretch(1)
+        # Content column: fills the width up to a comfortable maximum and is
+        # centred by equal stretches on both sides (not by an alignment flag,
+        # which would size it from its one-line hint and let wrapped text
+        # overflow).
+        self.content = QWidget()
+        self.content.setMaximumWidth(theme.px(1040))
+        self.content.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
+        content_layout = QVBoxLayout(self.content)
+        content_layout.setContentsMargins(0, 0, 0, 0)
+        content_layout.setSpacing(theme.px(10))
+        content_layout.addWidget(title)
+        content_layout.addWidget(subtitle)
+        content_layout.addSpacing(theme.px(28))
+        content_layout.addLayout(self.actions_grid)
+        content_layout.addSpacing(theme.px(32))
+        content_layout.addWidget(btn_exit_kiosk, 0, Qt.AlignHCenter)
 
-        self.setLayout(layout)
+        centre_row = QHBoxLayout()
+        centre_row.setContentsMargins(0, 0, 0, 0)
+        centre_row.addStretch(1)
+        centre_row.addWidget(self.content, 100)
+        centre_row.addStretch(1)
 
-    def primary_button_style(self):
-        return """
-            QPushButton {
-                background-color: #4F46E5;
-                color: white;
-                font-family: 'Segoe UI';
-                font-size: 20px;
-                font-weight: bold;
-                border-radius: 16px;
-                border: none;
-            }
-            QPushButton:hover { background-color: #4338CA; }
-            QPushButton:pressed { background-color: #3730A3; }
-        """
+        page, page_layout = theme.make_page()
+        page_layout.setContentsMargins(theme.px(32), theme.px(24), theme.px(32), theme.px(24))
+        page_layout.addStretch(1)
+        page_layout.addLayout(centre_row)
+        page_layout.addStretch(1)
+
+        # Scrolls instead of clipping when the window is too short.
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        scroll.viewport().setProperty("role", "page")
+        scroll.viewport().setAutoFillBackground(False)
+        scroll.setWidget(page)
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.addWidget(scroll)
+
+        self._reflow_actions(2)
+
+    @staticmethod
+    def action_tile(button, caption_text):
+        tile = QWidget()
+        tile.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Minimum)
+        column = QVBoxLayout(tile)
+        column.setContentsMargins(0, 0, 0, 0)
+        column.setSpacing(theme.px(10))
+        button.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        column.addWidget(button)
+        caption = theme.make_label(caption_text, "subtitle", word_wrap=True)
+        caption.setAlignment(Qt.AlignHCenter | Qt.AlignTop)
+        caption.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Minimum)
+        column.addWidget(caption)
+        column.addStretch(1)
+        tile.caption = caption
+        tile.button = button
+        return tile
+
+    def _reflow_actions(self, columns):
+        """Side by side when there is room, stacked on narrow windows."""
+        if columns == self._columns:
+            return
+        self._columns = columns
+        for tile in self.action_tiles:
+            self.actions_grid.removeWidget(tile)
+        for index, tile in enumerate(self.action_tiles):
+            if columns == 2:
+                self.actions_grid.addWidget(tile, 0, index)
+            else:
+                self.actions_grid.addWidget(tile, index, 0)
+        for column in range(2):
+            self.actions_grid.setColumnStretch(column, 1 if column < columns else 0)
+
+    def _fit_captions(self):
+        # Reserve the wrapped height of each description so it always sits
+        # fully below its button.
+        for tile in self.action_tiles:
+            width = tile.caption.width()
+            if width > 0:
+                tile.caption.setMinimumHeight(max(0, tile.caption.heightForWidth(width)))
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        tile_min = max(max(t.button.sizeHint().width() for t in self.action_tiles), theme.px(300))
+        available = min(self.content.maximumWidth(), self.width() - theme.px(64))
+        self._reflow_actions(2 if available >= 2 * tile_min + theme.px(28) else 1)
+        # Measure captions after the layout has applied the new widths.
+        QTimer.singleShot(0, self._fit_captions)
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        QTimer.singleShot(0, self._fit_captions)
 
     def go_to_checkin(self):
         checkin_widget = self.stack.widget(1)
@@ -133,17 +157,11 @@ class MainMenuScreen(QWidget):
             checkin_widget.prepare_for_scan()
         self.stack.setCurrentIndex(1)
 
-    def go_to_add_patient(self):
-        add_patient_widget = self.stack.widget(2)
-        if hasattr(add_patient_widget, "prepare_for_add"):
-            add_patient_widget.prepare_for_add()
+    def go_to_find_patient(self):
+        lookup_widget = self.stack.widget(2)
+        if hasattr(lookup_widget, "prepare_for_lookup"):
+            lookup_widget.prepare_for_lookup()
         self.stack.setCurrentIndex(2)
-
-    def go_to_edit_patient(self):
-        edit_patient_widget = self.stack.widget(3)
-        if hasattr(edit_patient_widget, "prepare_for_edit"):
-            edit_patient_widget.prepare_for_edit()
-        self.stack.setCurrentIndex(3)
 
     def exit_kiosk_context(self):
         if self.on_back_to_main:
@@ -156,32 +174,35 @@ class KioskRouter(QWidget):
     def __init__(self, on_back_to_main=None):
         super().__init__()
         self.setWindowTitle("Smart Clinic - Patient Kiosk")
-        self.setStyleSheet("""
-            KioskRouter { background-color: #FFFFFF; border: none; }
-            QStackedWidget { background-color: #FFFFFF; border: none; }
-        """)
+        self.setObjectName("KioskRouter")
+        self.setAttribute(Qt.WA_StyledBackground, True)
+
+        # Uses the app-wide theme; styles this window directly only when the
+        # application has not applied it (e.g. embedded in another app).
+        theme.apply_theme(self)
 
         self.stack = QStackedWidget(self)
 
         self.main_menu = MainMenuScreen(self.stack, on_back_to_main=on_back_to_main)
         self.checkin = CheckinScreen(self.stack)
-        self.add_patient = AddPatientScreen(self.stack)
-        self.edit_patient = EditPatientScreen(self.stack)
+        self.find_patient = PatientLookupScreen(self.stack)
 
         self.stack.addWidget(self.main_menu)
         self.stack.addWidget(self.checkin)
-        self.stack.addWidget(self.add_patient)
-        self.stack.addWidget(self.edit_patient)
+        self.stack.addWidget(self.find_patient)
 
         main_layout = QVBoxLayout()
         main_layout.setContentsMargins(0, 0, 0, 0)
-        main_layout.addWidget(self.stack)
+        # Scrolls rather than clipping if the window is smaller than a screen needs.
+        main_layout.addWidget(theme.scroll_guard(self.stack))
+        # Each screen is sized by itself, not by the largest screen.
+        theme.size_stacks_to_current_page(self)
         self.setLayout(main_layout)
 
 
 if __name__ == "__main__":
     app = QApplication(sys.argv)
+    theme.apply_app_theme(app)
     ex = KioskRouter()
-    ex.resize(800, 480)
-    ex.show()
+    theme.show_main_window(ex)
     sys.exit(app.exec_())
