@@ -34,41 +34,39 @@ class MainMenuScreen(QWidget):
         subtitle = theme.make_label("What would you like to do?", "subtitle", word_wrap=True)
         subtitle.setAlignment(Qt.AlignCenter)
 
-        btn_start = theme.make_button("Start Check-In", size="large")
+        btn_start = theme.MenuTile("Start Check-In", "Scan your patient card or type your ID.", "scan",
+                                   large=True)
         btn_start.clicked.connect(self.go_to_checkin)
+        theme.add_shadow(btn_start, blur=24, offset_y=4, alpha=18)
 
-        btn_find_patient = theme.make_button("Find Patient / Print Card", size="large")
+        btn_find_patient = theme.MenuTile("Find Patient / Print Card",
+                                          "Search for a patient and print their card.",
+                                          "printer", "#047857", "#D1FAE5", large=True)
         btn_find_patient.clicked.connect(self.go_to_find_patient)
+        theme.add_shadow(btn_find_patient, blur=24, offset_y=4, alpha=18)
 
-        # Each action is a self-contained tile: the button with its description
-        # laid out *below* it (never overlapping, whatever the width).
-        self.action_tiles = [
-            self.action_tile(btn_start, "Scan a patient card or type an ID to check in."),
-            self.action_tile(btn_find_patient, "Search for a patient and print or reprint their card."),
-        ]
+        self.action_tiles = [btn_start, btn_find_patient]
         self.actions_grid = QGridLayout()
-        self.actions_grid.setHorizontalSpacing(theme.px(28))
-        self.actions_grid.setVerticalSpacing(theme.px(20))
+        self.actions_grid.setHorizontalSpacing(theme.px(18))
+        self.actions_grid.setVerticalSpacing(theme.px(14))
         self._columns = None
 
-        btn_exit_kiosk = theme.make_button("Exit Kiosk", variant="ghost", min_width=260)
+        btn_exit_kiosk = theme.make_button("Exit Kiosk", variant="ghost", min_width=220)
         btn_exit_kiosk.clicked.connect(self.exit_kiosk_context)
 
         # Content column: fills the width up to a comfortable maximum and is
-        # centred by equal stretches on both sides (not by an alignment flag,
-        # which would size it from its one-line hint and let wrapped text
-        # overflow).
+        # centred by equal stretches on both sides.
         self.content = QWidget()
-        self.content.setMaximumWidth(theme.px(1040))
+        self.content.setMaximumWidth(theme.px(1000))
         self.content.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
         content_layout = QVBoxLayout(self.content)
         content_layout.setContentsMargins(0, 0, 0, 0)
-        content_layout.setSpacing(theme.px(10))
+        content_layout.setSpacing(theme.px(8))
         content_layout.addWidget(title)
         content_layout.addWidget(subtitle)
-        content_layout.addSpacing(theme.px(28))
+        content_layout.addSpacing(theme.px(20))
         content_layout.addLayout(self.actions_grid)
-        content_layout.addSpacing(theme.px(32))
+        content_layout.addSpacing(theme.px(18))
         content_layout.addWidget(btn_exit_kiosk, 0, Qt.AlignHCenter)
 
         centre_row = QHBoxLayout()
@@ -87,6 +85,7 @@ class MainMenuScreen(QWidget):
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QFrame.NoFrame)
+        scroll.setFocusPolicy(Qt.NoFocus)
         scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         scroll.viewport().setProperty("role", "page")
         scroll.viewport().setAutoFillBackground(False)
@@ -97,24 +96,6 @@ class MainMenuScreen(QWidget):
         layout.addWidget(scroll)
 
         self._reflow_actions(2)
-
-    @staticmethod
-    def action_tile(button, caption_text):
-        tile = QWidget()
-        tile.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Minimum)
-        column = QVBoxLayout(tile)
-        column.setContentsMargins(0, 0, 0, 0)
-        column.setSpacing(theme.px(10))
-        button.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
-        column.addWidget(button)
-        caption = theme.make_label(caption_text, "subtitle", word_wrap=True)
-        caption.setAlignment(Qt.AlignHCenter | Qt.AlignTop)
-        caption.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Minimum)
-        column.addWidget(caption)
-        column.addStretch(1)
-        tile.caption = caption
-        tile.button = button
-        return tile
 
     def _reflow_actions(self, columns):
         """Side by side when there is room, stacked on narrow windows."""
@@ -131,25 +112,10 @@ class MainMenuScreen(QWidget):
         for column in range(2):
             self.actions_grid.setColumnStretch(column, 1 if column < columns else 0)
 
-    def _fit_captions(self):
-        # Reserve the wrapped height of each description so it always sits
-        # fully below its button.
-        for tile in self.action_tiles:
-            width = tile.caption.width()
-            if width > 0:
-                tile.caption.setMinimumHeight(max(0, tile.caption.heightForWidth(width)))
-
     def resizeEvent(self, event):
         super().resizeEvent(event)
-        tile_min = max(max(t.button.sizeHint().width() for t in self.action_tiles), theme.px(300))
         available = min(self.content.maximumWidth(), self.width() - theme.px(64))
-        self._reflow_actions(2 if available >= 2 * tile_min + theme.px(28) else 1)
-        # Measure captions after the layout has applied the new widths.
-        QTimer.singleShot(0, self._fit_captions)
-
-    def showEvent(self, event):
-        super().showEvent(event)
-        QTimer.singleShot(0, self._fit_captions)
+        self._reflow_actions(2 if available >= 2 * theme.px(330) + theme.px(18) else 1)
 
     def go_to_checkin(self):
         checkin_widget = self.stack.widget(1)

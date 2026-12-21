@@ -74,12 +74,23 @@ def escape_formula_text(value):
 
 
 def clean_value(value):
-    """Convert an Airtable field value to display text."""
+    """
+    Convert an Airtable field value to display text:
+    ['Russian'] -> 'Russian', lists joined with ', ', dicts (collaborators,
+    linked values) -> their name/text.
+    """
     if value is None:
         return ""
-    if isinstance(value, list):
-        return ", ".join(str(item).strip() for item in value if str(item).strip())
-    return str(value).strip()
+    if isinstance(value, dict):
+        for key in ("name", "text", "value", "email", "url"):
+            if value.get(key):
+                return str(value[key]).strip()
+        return ""
+    if isinstance(value, (list, tuple)):
+        parts = [clean_value(item) for item in value]
+        return ", ".join(part for part in parts if part)
+    text = str(value).strip()
+    return "" if text.lower() in ("none", "null", "nan") else text
 
 
 class PatientRepository:
@@ -114,6 +125,18 @@ class PatientRepository:
     def _require_table(self):
         if self.table is None:
             raise PatientLookupError(self.error or "Airtable is not available.")
+
+    def list_all(self):
+        """
+        Every patient record, sorted by name (read-only). Used to pre-load the
+        Find Patient list, which is then filtered locally as the user types.
+        """
+        self._require_table()
+        try:
+            return self.table.all(sort=["Name"])
+        except Exception as error:
+            print(f"PatientRepository: list failed: {error}")
+            raise PatientLookupError("Could not load patients from Airtable. Check the connection.")
 
     def search_by_name(self, text):
         """

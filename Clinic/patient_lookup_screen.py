@@ -2,8 +2,10 @@
 """
 Find Patient / Print Card screen (read-only).
 
-- Scan a patient card (raw Personal ID) to open that patient's profile.
-- Or type part of a name to get a results list and choose a patient.
+- Opens with every patient listed (loaded from Airtable in the background).
+- Typing in the search box filters the list instantly by name or Personal ID.
+- Scanning a patient card (raw Personal ID) opens that patient's profile
+  directly - no click needed, the scanner field has focus automatically.
 - The profile is read-only and offers Print / Reprint Card.
 
 Patients cannot be created, edited or deleted from this screen.
@@ -16,7 +18,7 @@ from PyQt5.QtWidgets import (
     QApplication, QWidget, QVBoxLayout, QHBoxLayout, QLineEdit,
     QStackedWidget, QListWidget, QListWidgetItem
 )
-from PyQt5.QtCore import Qt, QTimer, QEvent
+from PyQt5.QtCore import Qt, QThread, pyqtSignal
 
 import kiosk_theme as theme
 from patient_repository import PatientRepository, PatientLookupError, clean_value
@@ -28,33 +30,57 @@ except Exception:
     print_label = None
 
 
-# (Airtable field name, display label, full width) shown on the read-only profile.
+# (Airtable field name, display label) shown on the read-only profile.
 PROFILE_FIELDS = [
-    ("Personal ID", "Personal ID", False),
-    ("Name", "Full Name", False),
-    ("Language", "Language", False),
-    ("Date of Birth", "Date of Birth", False),
-    ("Phone", "Phone", False),
-    ("Gender", "Gender", False),
-    ("ID Type", "ID Type", False),
-    ("City \\ Unhoused", "City / Unhoused", False),
-    ("Referred by", "Referred by", False),
-    ("Manual ID", "Manual ID", False),
-    ("Emergy contact", "Emergency Contact", True),
-    ("Notes", "Notes", True),
+    ("Personal ID", "Personal ID"),
+    ("Name", "Full Name"),
+    ("Language", "Language"),
+    ("Date of Birth", "Date of Birth"),
+    ("Phone", "Phone"),
+    ("Gender", "Gender"),
+    ("ID Type", "ID Type"),
+    ("City \\ Unhoused", "City / Unhoused"),
+    ("Referred by", "Referred by"),
+    ("Manual ID", "Manual ID"),
+    ("Emergy contact", "Emergency Contact"),
+    ("Notes", "Notes"),
 ]
+
+# Rows drawn in the list at once; typing narrows the list further.
+MAX_LIST_ROWS = 200
+
+
+class PatientLoader(QThread):
+    """Loads all patients off the UI thread so the screen never freezes."""
+
+    loaded = pyqtSignal(list)
+    failed = pyqtSignal(str)
+
+    def __init__(self, repository, parent=None):
+        super().__init__(parent)
+        self.repository = repository
+
+    def run(self):
+        try:
+            self.loaded.emit(self.repository.list_all())
+        except PatientLookupError as error:
+            self.failed.emit(str(error))
+        except Exception as error:
+            print(f"PatientLoader: {error}")
+            self.failed.emit("Could not load patients from Airtable.")
 
 
 class PatientLookupScreen(QWidget):
-    """Read-only patient search, profile view and card printing."""
+    """Read-only patient list, profile view and card printing."""
 
     def __init__(self, stack):
         super().__init__()
 
         self.stack = stack
         self.repository = PatientRepository()
+        self.all_patients = []
+        self.loader = None
         self.current_fields = {}
-        self.opened_from_results = False
 
         self.internal_stack = QStackedWidget(self)
         self.init_search_page()   # index 0
@@ -77,43 +103,30 @@ class PatientLookupScreen(QWidget):
 
         header, _, _ = theme.make_header(
             "Find Patient / Print Card",
-            "Scan a patient card, or search by name.",
+            "Scan a patient card, or type to filter the list.",
             left=back_btn,
         )
         layout.addLayout(header)
 
         # Hidden field that receives scanner input. The scanner behaves like
         # a keyboard and sends Enter after the raw Personal ID.
-        self.scan_input = QLineEdit()
-        self.scan_input.setProperty("role", "scanner")
-        self.scan_input.setFixedSize(1, 1)
-        self.scan_input.returnPressed.connect(self.handle_scan)
-
-        scan_row = QHBoxLayout()
-        scan_row.setSpacing(theme.px(12))
-
-        self.scan_state_label = theme.make_status_label()
-
-        scan_btn = theme.make_button("Scan Card", variant="secondary", min_width=150)
-        scan_btn.clicked.connect(self.focus_scanner)
-
-        scan_row.addWidget(self.scan_input)
-        scan_row.addWidget(self.scan_state_label, stretch=1)
-        scan_row.addWidget(scan_btn)
-        layout.addLayout(scan_row)
+        self.scan_input = theme.make_hidden_scanner(page, self.handle_scan)
 
         search_row = QHBoxLayout()
         search_row.setSpacing(theme.px(12))
 
         self.search_input = QLineEdit()
-        self.search_input.setPlaceholderText("Type part of the patient's name")
-        self.search_input.returnPressed.connect(self.handle_name_search)
+        self.search_input.setPlaceholderText("Type a name or Personal ID to filter")
+        theme.add_search_icon(self.search_input)
+        self.search_input.textChanged.connect(self.apply_filter)
+        # A card scanned while the search box has focus lands here.
+        self.search_input.returnPressed.connect(self.handle_search_return)
 
-        search_btn = theme.make_button("Search", min_width=150)
-        search_btn.clicked.connect(self.handle_name_search)
+        clear_btn = theme.make_button("Clear", variant="secondary", min_width=120)
+        clear_btn.clicked.connect(self.clear_filter)
 
         search_row.addWidget(self.search_input, stretch=1)
-        search_row.addWidget(search_btn)
+        search_row.addWidget(clear_btn)
         layout.addLayout(search_row)
 
         self.search_status = theme.make_status_label()
@@ -121,14 +134,14 @@ class PatientLookupScreen(QWidget):
 
         self.results_list = QListWidget()
         self.results_list.setVerticalScrollMode(QListWidget.ScrollPerPixel)
-        self.results_list.itemActivated.connect(self.open_selected_result)
+        theme.make_person_list(self.results_list)
         self.results_list.itemClicked.connect(self.open_selected_result)
         layout.addWidget(self.results_list, stretch=1)
 
-        self.search_input.installEventFilter(self)
-        self.scan_input.installEventFilter(self)
-
         self.internal_stack.addWidget(page)
+
+        # Zero-click scanning on this page.
+        self.scanner_guard = theme.ScannerFocusGuard(page, self.scan_input)
 
     # -----------------------------------------------------------------
     # Profile page
@@ -136,7 +149,7 @@ class PatientLookupScreen(QWidget):
     def init_profile_page(self):
         page, root = theme.make_page()
 
-        self.profile_back_btn = theme.make_button("Back", variant="secondary", min_width=190)
+        self.profile_back_btn = theme.make_button("Back to List", variant="secondary")
         self.profile_back_btn.clicked.connect(self.back_to_search)
 
         self.print_btn = theme.make_button("Print / Reprint Card")
@@ -145,44 +158,92 @@ class PatientLookupScreen(QWidget):
         header, self.profile_title, _ = theme.make_header(
             "Patient", left=self.profile_back_btn, right=(self.print_btn,)
         )
+        self.profile_title.setWordWrap(True)
         root.addLayout(header)
 
         self.profile_status = theme.make_status_label()
         root.addWidget(self.profile_status)
 
         self.profile_view = theme.ProfileView(PROFILE_FIELDS)
-        self.profile_labels = self.profile_view.labels
         root.addWidget(self.profile_view, stretch=1)
 
         self.internal_stack.addWidget(page)
 
     # -----------------------------------------------------------------
-    # Scanner focus handling
+    # Loading & filtering
     # -----------------------------------------------------------------
-    def eventFilter(self, obj, event):
-        if obj in (self.search_input, self.scan_input) and event.type() in (
-            QEvent.FocusIn, QEvent.FocusOut
-        ):
-            QTimer.singleShot(0, self.update_scan_state)
-        return super().eventFilter(obj, event)
+    def load_patients(self):
+        if not self.repository.is_ready:
+            self.set_status(self.search_status, self.repository.error, False)
+            return
+        if self.loader is not None and self.loader.isRunning():
+            return
 
-    def update_scan_state(self):
-        if self.scan_input.hasFocus():
-            theme.set_status(self.scan_state_label, "Ready to scan a patient card.", "info")
+        theme.set_status(self.search_status, "Loading patients...", "info")
+        self.loader = PatientLoader(self.repository, self)
+        self.loader.loaded.connect(self.on_patients_loaded)
+        self.loader.failed.connect(lambda message: self.set_status(self.search_status, message, False))
+        self.loader.start()
+
+    def on_patients_loaded(self, records):
+        self.all_patients = records
+        self.apply_filter()
+
+    @staticmethod
+    def _summary(record):
+        fields = record.get("fields", {}) or {}
+        name = clean_value(fields.get("Name"))
+        personal_id = clean_value(fields.get("Personal ID"))
+        return name, personal_id, clean_value(fields.get("Date of Birth"))
+
+    def filtered_patients(self):
+        query = self.search_input.text().strip().lower()
+        if not query:
+            return list(self.all_patients)
+        matches = []
+        for record in self.all_patients:
+            name, personal_id, _ = self._summary(record)
+            if query in name.lower() or query in personal_id.lower():
+                matches.append(record)
+        return matches
+
+    def apply_filter(self):
+        """Redraw the list from the loaded patients (called on every keystroke)."""
+        matches = self.filtered_patients()
+
+        self.results_list.setUpdatesEnabled(False)
+        self.results_list.clear()
+        for record in matches[:MAX_LIST_ROWS]:
+            name, personal_id, dob = self._summary(record)
+            item = QListWidgetItem(name or "(no name)")
+            item.setData(theme.PersonDelegate.META_ROLE,
+                         f"ID {personal_id or '-'}   ·   Born {dob or '-'}")
+            item.setData(Qt.UserRole, record)
+            self.results_list.addItem(item)
+        self.results_list.setUpdatesEnabled(True)
+
+        if self.loader is not None and self.loader.isRunning() and not self.all_patients:
+            return
+        if not self.all_patients:
+            self.set_status(self.search_status, "No patients were found in Airtable.", False)
+        elif not matches:
+            self.set_status(self.search_status, "No matching patient was found.", False)
+        elif len(matches) > MAX_LIST_ROWS:
+            theme.set_status(
+                self.search_status,
+                f"Showing the first {MAX_LIST_ROWS} of {len(matches)} patients. Type to narrow the list.",
+                "muted"
+            )
         else:
             theme.set_status(
-                self.scan_state_label, "Typing mode - press 'Scan Card' to scan.", "muted"
+                self.search_status,
+                f"{len(matches)} patient(s). Tap a patient to open the profile.",
+                "muted"
             )
 
-    def focus_scanner(self):
-        self.scan_input.clear()
-        self.scan_input.setFocus(Qt.OtherFocusReason)
-        self.update_scan_state()
-
-    def showEvent(self, event):
-        super().showEvent(event)
-        if self.internal_stack.currentIndex() == 0:
-            QTimer.singleShot(50, self.focus_scanner)
+    def clear_filter(self):
+        self.search_input.clear()
+        self.scanner_guard.focus_scanner(clear=True)
 
     # -----------------------------------------------------------------
     # Actions
@@ -190,68 +251,45 @@ class PatientLookupScreen(QWidget):
     def handle_scan(self):
         scanned = self.scan_input.text().strip()
         self.scan_input.clear()
+        if scanned:
+            self.open_by_personal_id(scanned)
 
-        if not scanned:
+    def handle_search_return(self):
+        """Enter in the search box: a scanned card, or a single filtered match."""
+        text = self.search_input.text().strip()
+        if not text:
             return
+        for record in self.all_patients:
+            if self._summary(record)[1] == text:
+                self.show_profile(record)
+                return
+        matches = self.filtered_patients()
+        if len(matches) == 1:
+            self.show_profile(matches[0])
+        elif text.isdigit():
+            # Looks like an ID that is not in the loaded list: ask Airtable.
+            self.open_by_personal_id(text)
 
-        self.results_list.clear()
-
+    def open_by_personal_id(self, personal_id):
         try:
-            record = self.repository.find_by_personal_id(scanned)
+            record = self.repository.find_by_personal_id(personal_id)
         except PatientLookupError as error:
             self.set_status(self.search_status, str(error), False)
-            self.focus_scanner()
             return
-
-        theme.clear_status(self.search_status)
-        self.show_profile(record, from_results=False)
-
-    def handle_name_search(self):
-        self.results_list.clear()
-
-        try:
-            records, truncated = self.repository.search_by_name(self.search_input.text())
-        except PatientLookupError as error:
-            self.set_status(self.search_status, str(error), False)
-            return
-
-        if not records:
-            self.set_status(self.search_status, "No matching patient was found.", False)
-            return
-
-        for record in records:
-            fields = record.get("fields", {}) or {}
-            name = clean_value(fields.get("Name")) or "(no name)"
-            personal_id = clean_value(fields.get("Personal ID")) or "-"
-            dob = clean_value(fields.get("Date of Birth")) or "-"
-
-            item = QListWidgetItem(f"{name}     ·     ID {personal_id}     ·     Born {dob}")
-            item.setData(Qt.UserRole, record)
-            self.results_list.addItem(item)
-
-        message = f"{len(records)} patient(s) found. Tap a patient to open the profile."
-        if truncated:
-            message = (
-                f"Showing the first {len(records)} matches. "
-                "Type more of the name to narrow the results."
-            )
-        self.set_status(self.search_status, message, True)
+        self.show_profile(record)
 
     def open_selected_result(self, item):
         record = item.data(Qt.UserRole) if item else None
         if record:
-            self.show_profile(record, from_results=True)
+            self.show_profile(record)
 
-    def show_profile(self, record, from_results):
+    def show_profile(self, record):
         self.current_fields = dict(record.get("fields", {}) or {})
-        self.opened_from_results = from_results
-
-        for field_name, label in self.profile_labels.items():
-            label.setText(clean_value(self.current_fields.get(field_name)) or "-")
+        self.profile_view.set_fields(self.current_fields)
 
         name = clean_value(self.current_fields.get("Name")) or "Patient"
-        self.profile_title.setText(name)
-        self.profile_back_btn.setText("Back to Results" if from_results else "Back to Scan")
+        # The name is shown in the profile's name card below the header.
+        self.profile_title.setText("Patient Profile")
 
         has_id = bool(clean_value(self.current_fields.get("Personal ID")))
         self.print_btn.setEnabled(has_id)
@@ -292,27 +330,21 @@ class PatientLookupScreen(QWidget):
     # Navigation
     # -----------------------------------------------------------------
     def prepare_for_lookup(self):
-        """Reset the screen each time it is opened from the menu."""
+        """Reset the screen each time it is opened from the menu and reload."""
         self.current_fields = {}
         self.search_input.clear()
-        self.results_list.clear()
-        theme.clear_status(self.search_status)
         theme.clear_status(self.profile_status)
-
-        if not self.repository.is_ready:
-            self.set_status(self.search_status, self.repository.error, False)
-
         self.internal_stack.setCurrentIndex(0)
-        QTimer.singleShot(50, self.focus_scanner)
+        self.apply_filter()
+        self.load_patients()
+        self.scanner_guard.focus_scanner(clear=True)
 
     def back_to_search(self):
+        """Back to the list, keeping the current filter."""
         self.current_fields = {}
         theme.clear_status(self.profile_status)
         self.internal_stack.setCurrentIndex(0)
-
-        if not self.opened_from_results:
-            theme.clear_status(self.search_status)
-        QTimer.singleShot(50, self.focus_scanner)
+        self.scanner_guard.focus_scanner(clear=True)
 
     def go_back(self):
         if self.stack is not None:

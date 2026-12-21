@@ -31,6 +31,7 @@ class LowStockReportDialog(QDialog):
     def __init__(self, parent=None, data=None):
         super().__init__(parent)
         self.setWindowTitle("Low Stock Inventory Report")
+        theme.prepare_dialog(self)
         self.resize(theme.px(760), theme.px(520))
 
         layout = QVBoxLayout(self)
@@ -69,10 +70,11 @@ class LowStockReportDialog(QDialog):
 
     @staticmethod
     def _display(value):
-        """Show whole-number quantities as 18, not 18.0 (display only)."""
+        """Display text: 18 not 18.0, 'Prednisone' not ['Prednisone'],
+        the barcode not {'text': ...} (display only)."""
         if isinstance(value, float) and value.is_integer():
             return str(int(value))
-        return str(value)
+        return theme.clean_display(value)
 
     def load(self, data):
         self.table.setRowCount(0)

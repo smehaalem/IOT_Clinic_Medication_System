@@ -5,13 +5,12 @@ sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.append(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 
 from PyQt5.QtWidgets import (
-    QWidget, QVBoxLayout, QHBoxLayout, QLabel, QLineEdit,
+    QWidget, QVBoxLayout, QHBoxLayout, QLineEdit,
     QPushButton, QTableWidget, QTableWidgetItem, QComboBox,
-    QFrame, QMessageBox, QHeaderView, QStackedWidget, QListWidget, QListWidgetItem,
+    QMessageBox, QHeaderView, QStackedWidget, QListWidget, QListWidgetItem,
     QSizePolicy
 )
 from PyQt5.QtCore import Qt, QSize, QEvent
-from PyQt5.QtGui import QCursor
 import airtable_api
 import app_theme as theme
 
@@ -23,39 +22,34 @@ class StaffFormPage(QWidget):
         super().__init__(parent)
         self.on_close_callback = on_close_callback
         self.user_data = None
-        self.current_focused_input = None
         self.init_ui()
 
     def init_ui(self):
         self.setProperty("role", "page")
         self.setAttribute(Qt.WA_StyledBackground, True)
-        main_layout = QHBoxLayout(self)
+        main_layout = QVBoxLayout(self)
         main_layout.setContentsMargins(theme.px(24), theme.px(18), theme.px(24), theme.px(18))
-        main_layout.setSpacing(theme.px(16))
+        main_layout.setSpacing(theme.px(14))
 
-        # Form card
+        # Navigation in the header so it is always visible.
+        self.back_btn = QPushButton("Back")
+        theme.style(self.back_btn, variant="secondary")
+        self.back_btn.clicked.connect(self.handle_back_click)
+
+        header, self.form_title, _ = theme.make_header("Register New Staff Member", left=self.back_btn)
+        main_layout.addLayout(header)
+
         form_card, form_layout = theme.make_card()
 
-        self.form_title = theme.make_label("Register New Staff Member", "section")
-        form_layout.addWidget(self.form_title)
-
         self.fullname_input = QLineEdit()
-        self.fullname_input.focusInEvent = lambda event: self.handle_input_focus(self.fullname_input, event)
-
         self.username_input = QLineEdit()
-        self.username_input.focusInEvent = lambda event: self.handle_input_focus(self.username_input, event)
-
         self.password_input = QLineEdit()
-        self.password_input.focusInEvent = lambda event: self.handle_input_focus(self.password_input, event)
-
         self.pincode_input = QLineEdit()
-        self.pincode_input.focusInEvent = lambda event: self.handle_input_focus(self.pincode_input, event)
 
         self.role_combobox = QComboBox()
         self.role_combobox.addItems(["Maneger", "Doctor", "Nurse", "Assistant"])
         self.role_combobox.currentIndexChanged.connect(self.toggle_email_field_visibility)
 
-        # Two columns so the form fits a 1366x768 screen next to the keyboard.
         fields_grid, _ = theme.form_grid([
             ("Full Name", self.fullname_input),
             ("Username", self.username_input),
@@ -71,57 +65,24 @@ class StaffFormPage(QWidget):
         email_lay.addWidget(theme.make_label("Manager Email (Expiry Alerts)", "field-label"))
         self.email_input = QLineEdit()
         self.email_input.setPlaceholderText("manager@clinic.com")
-        self.email_input.focusInEvent = lambda event: self.handle_input_focus(self.email_input, event)
         email_lay.addWidget(self.email_input)
         fields_grid.addWidget(self.email_container, 2, 1)
 
         form_layout.addLayout(fields_grid)
         form_layout.addStretch()
 
-        btn_layout = QHBoxLayout()
-        btn_layout.setSpacing(theme.px(12))
-        self.back_btn = QPushButton("Back")
-        theme.style(self.back_btn, variant="secondary")
-        self.back_btn.clicked.connect(self.handle_back_click)
-
         self.submit_btn = QPushButton("Save Account")
         theme.style(self.submit_btn, variant="success")
         self.submit_btn.clicked.connect(self.handle_save)
+        form_layout.addWidget(self.submit_btn)
 
-        btn_layout.addWidget(self.back_btn, stretch=1)
-        btn_layout.addWidget(self.submit_btn, stretch=2)
-        form_layout.addLayout(btn_layout)
-
-        main_layout.addWidget(form_card, stretch=4)
-
-        # Touch keyboard
-        kb_card, kb_layout = theme.make_card(margins=(16, 14, 16, 14), role="panel")
-        kb_layout.addWidget(theme.make_label("Touch Keyboard", "field-label"))
-
-        rows = [
-            ['1', '2', '3', '4', '5', '6', '7', '8', '9', '0'],
-            ['q', 'w', 'e', 'r', 't', 'y', 'u', 'i', 'o', 'p'],
-            ['a', 's', 'd', 'f', 'g', 'h', 'j', 'k', 'l', '-'],
-            ['z', 'x', 'c', 'v', 'b', 'n', 'm', '@', '.', '⌫'],
-            ['Space', 'Clear']
-        ]
-
-        for row in rows:
-            row_layout = QHBoxLayout()
-            row_layout.setSpacing(theme.px(6))
-            for key in row:
-                btn = QPushButton(theme.key_label(key))
-                btn.setFocusPolicy(Qt.NoFocus)
-                theme.style_key(btn, action=key in ['⌫', 'Clear'])
-                btn.clicked.connect(lambda checked, k=key: self.handle_key_press(k))
-                row_layout.addWidget(btn, stretch=3 if key == 'Space' else 1)
-            kb_layout.addLayout(row_layout)
-        kb_layout.addStretch()
-
-        main_layout.addWidget(kb_card, stretch=5)
+        main_layout.addWidget(form_card, stretch=1)
 
         self.toggle_email_field_visibility()
-        self.handle_input_focus(self.fullname_input, None)
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self.fullname_input.setFocus(Qt.OtherFocusReason)
 
     def set_user_data(self, user_data=None):
         self.user_data = user_data
@@ -145,7 +106,7 @@ class StaffFormPage(QWidget):
             self.role_combobox.setCurrentIndex(0)
 
         self.toggle_email_field_visibility()
-        self.handle_input_focus(self.fullname_input, None)
+        self.fullname_input.setFocus(Qt.OtherFocusReason)
 
     def toggle_email_field_visibility(self):
         if self.role_combobox.currentText() == "Maneger":
@@ -153,25 +114,6 @@ class StaffFormPage(QWidget):
         else:
             self.email_input.clear()
             self.email_container.hide()
-
-    def handle_input_focus(self, input_field, event):
-        for box in [self.fullname_input, self.username_input, self.password_input, self.pincode_input, self.email_input]:
-            theme.set_active(box, False)
-        self.current_focused_input = input_field
-        if event: super(QLineEdit, input_field).focusInEvent(event)
-        theme.set_active(input_field, True)
-
-    def handle_key_press(self, key):
-        if not self.current_focused_input: return
-        txt = self.current_focused_input.text()
-        if key == '⌫':
-            self.current_focused_input.setText(txt[:-1])
-        elif key == 'Clear':
-            self.current_focused_input.clear()
-        elif key == 'Space':
-            self.current_focused_input.setText(txt + ' ')
-        else:
-            self.current_focused_input.setText(txt + key)
 
     def handle_back_click(self):
         if self.on_close_callback: self.on_close_callback(False)
@@ -231,12 +173,13 @@ class UserManagementPage(QWidget):
         container, container_layout = theme.make_card()
 
         header = QHBoxLayout()
-        header.addWidget(theme.make_label("Manager Portal", "title"))
-        header.addStretch()
+        title_block, _, _ = theme.make_title_block(
+            "Manager Portal", "Staff accounts and stock disposal.", "shield", "#6D28D9", "#EDE9FE")
+        header.addWidget(title_block, 1)
         back_btn = QPushButton("Back to Menu")
         theme.style(back_btn, variant="secondary")
         back_btn.clicked.connect(self.on_back_to_menu)
-        header.addWidget(back_btn)
+        header.addWidget(back_btn, 0, Qt.AlignTop)
         container_layout.addLayout(header)
 
         navigation_tabs = QHBoxLayout()
@@ -261,6 +204,13 @@ class UserManagementPage(QWidget):
         navigation_tabs.addStretch()
         navigation_tabs.addWidget(self.add_staff_fab)
         container_layout.addLayout(navigation_tabs)
+
+        # Live filter for the list on the current tab (nothing to click).
+        self.filter_input = QLineEdit()
+        self.filter_input.setPlaceholderText("Type to filter the list...")
+        theme.add_search_icon(self.filter_input)
+        self.filter_input.textChanged.connect(self.apply_hub_filter)
+        container_layout.addWidget(self.filter_input)
 
         self.admin_sub_stack = QStackedWidget()
 
@@ -294,7 +244,7 @@ class UserManagementPage(QWidget):
         theme.style(self.refresh_hub_btn, variant="secondary")
         self.refresh_hub_btn.clicked.connect(self.sync_current_hub_view)
         container_layout.addWidget(self.refresh_hub_btn)
-        view_layout.addWidget(container)
+        view_layout.addWidget(container, stretch=1)
 
         self.outer_stack.addWidget(self.main_view_widget)
 
@@ -321,6 +271,9 @@ class UserManagementPage(QWidget):
             self.load_users_data()
 
     def switch_admin_tab(self, index):
+        self.filter_input.blockSignals(True)
+        self.filter_input.clear()
+        self.filter_input.blockSignals(False)
         self.admin_sub_stack.setCurrentIndex(index)
         if index == 0:
             self.tab_users_btn.setChecked(True)
@@ -332,6 +285,23 @@ class UserManagementPage(QWidget):
             self.tab_meds_btn.setChecked(True)
             self.add_staff_fab.hide()
             self.load_inventory_disposal_data()
+
+    def apply_hub_filter(self):
+        """Hide rows that do not contain the filter text (current tab only)."""
+        query = self.filter_input.text().strip().lower()
+        if self.admin_sub_stack.currentIndex() == 0:
+            table = self.page_users_widget
+            for row in range(table.rowCount()):
+                text = " ".join(
+                    table.item(row, col).text() for col in range(3) if table.item(row, col)
+                ).lower()
+                table.setRowHidden(row, bool(query) and query not in text)
+        else:
+            lst = self.page_meds_list
+            for i in range(lst.count()):
+                row = lst.itemWidget(lst.item(i))
+                text = row.info_label.text().lower() if row is not None and hasattr(row, "info_label") else ""
+                lst.item(i).setHidden(bool(query) and query not in text)
 
     def sync_current_hub_view(self):
         if self.admin_sub_stack.currentIndex() == 0:
@@ -378,6 +348,7 @@ class UserManagementPage(QWidget):
                 actions_layout.addWidget(del_btn)
                 actions_layout.addStretch()
                 self.page_users_widget.setCellWidget(row_idx, 3, actions_widget)
+            self.apply_hub_filter()
         except Exception as e:
             print(f"Error table sync: {e}")
 
@@ -442,6 +413,7 @@ class UserManagementPage(QWidget):
                 row_widget.purge_btn = purge_btn
                 self.page_meds_list.setItemWidget(item, row_widget)
             self._fit_disposal_rows()
+            self.apply_hub_filter()
         except Exception as e:
             print(f"Error inventory sync: {e}")
 

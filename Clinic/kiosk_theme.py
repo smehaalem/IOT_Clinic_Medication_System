@@ -19,5 +19,5 @@ from app_theme import *  # noqa: F401,F403
 from app_theme import (  # noqa: F401  (explicit names used by the kiosk)
     apply_app_theme, apply_theme, clear_status, make_button, make_card,
     make_header, make_label, make_page, make_status_label, px, set_status,
-    ProfileView,
+    ProfileView, ScannerFocusGuard, clean_display,
 )

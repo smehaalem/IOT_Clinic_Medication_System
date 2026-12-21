@@ -6,21 +6,24 @@ sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.append(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 
 from PyQt5.QtWidgets import (
-    QWidget, QVBoxLayout, QHBoxLayout, QLabel, QLineEdit,
-    QPushButton, QFrame, QMessageBox, QStackedWidget, QTableWidget,
+    QWidget, QVBoxLayout, QHBoxLayout, QLineEdit,
+    QPushButton, QMessageBox, QStackedWidget, QTableWidget,
     QTableWidgetItem, QComboBox, QHeaderView, QCheckBox
 )
-from PyQt5.QtCore import Qt, QEvent
-from PyQt5.QtGui import QCursor
+from PyQt5.QtCore import Qt
+from PyQt5.QtGui import QIntValidator, QColor
 import airtable_api
 import app_theme as theme
+from screen.inventory_view_page import days_until
 
 
 class DispenseMedicationPage(QWidget):
     """
-    Advanced Medication Dispensing Core Workspace.
-    Supports dynamic Hybrid FIFO calculations, explicit batch selection, tabular UX layouts,
-    and optimized touchscreen scroll behaviors with enhanced large text visibility.
+    Medication Dispensing workspace.
+
+    Screen 0 lists every medicine in stock and filters instantly as the user
+    types or scans (the search box has focus on open). Screen 1 shows the
+    batches and runs the Hybrid FIFO allocation.
     """
 
     def __init__(self, parent=None, on_back_to_menu=None):
@@ -28,7 +31,6 @@ class DispenseMedicationPage(QWidget):
         self.on_back_to_menu = on_back_to_menu
         self.user_role = "User"
         self.user_full_name = "System User"
-        self.current_focused_input = None
         self.scanned_barcode = ""
         self.loaded_batches = []
         self.all_cached_inventory = []
@@ -48,6 +50,7 @@ class DispenseMedicationPage(QWidget):
         self.user_role = str(role).strip().lower()
         self.user_full_name = str(full_name).strip()
         self.preload_inventory_cache()
+        self.run_live_filter()
 
     def preload_inventory_cache(self):
         """ Pulls inventory and unpacks the Barcode lookup field list structure """
@@ -63,10 +66,8 @@ class DispenseMedicationPage(QWidget):
                 qty = airtable_api.safe_extract(fields.get("Current Pills Count"), int)
                 if qty > 0:
                     raw_b = fields.get("Barcode lookup") or fields.get("Barcode", "")
-                    if isinstance(raw_b, list):
-                        clean_b = str(raw_b[0]).strip() if raw_b else ""
-                    else:
-                        clean_b = str(raw_b).strip()
+                    # "" for medicines without a real barcode (e.g. "NO_BARCODE").
+                    clean_b = airtable_api.clean_barcode_value(raw_b)
 
                     self.all_cached_inventory.append({
                         "id": r.id if hasattr(r, 'id') else r.get('id'),
@@ -86,47 +87,40 @@ class DispenseMedicationPage(QWidget):
     # =====================================================================
     def init_scan_screen(self):
         page, page_layout = theme.make_page()
-        main_layout = QHBoxLayout()
-        main_layout.setSpacing(theme.px(16))
-        page_layout.addLayout(main_layout, stretch=1)
 
         left_card, left_layout = theme.make_card()
 
         header_layout = QHBoxLayout()
-        title = theme.make_label("Dispense Medication", "title")
+        title, _, _ = theme.make_title_block(
+            "Dispense Medication", "Scan a box or pick a medicine to give.",
+            "pill", "#047857", "#D1FAE5")
 
         back_btn = QPushButton("Back to Menu")
         theme.style(back_btn, variant="secondary")
         back_btn.clicked.connect(self.clear_page)
         back_btn.clicked.connect(self.on_back_to_menu)
-        header_layout.addWidget(title)
-        header_layout.addStretch()
-        header_layout.addWidget(back_btn)
+        header_layout.addWidget(title, 1)
+        header_layout.addWidget(back_btn, 0, Qt.AlignTop)
         left_layout.addLayout(header_layout)
 
-        search_type_layout = QHBoxLayout()
-        search_type_layout.setSpacing(theme.px(12))
-        lbl = theme.make_label("Filter Criteria", "field-label")
-        search_type_layout.addWidget(lbl)
-
-        self.search_type_combo = QComboBox()
-        self.search_type_combo.addItems(["Barcode", "Medicine Name", "Active Ingredient", "Batch ID"])
-        self.search_type_combo.setMinimumWidth(theme.px(240))
-        self.search_type_combo.currentIndexChanged.connect(self.run_live_filter)
-        search_type_layout.addWidget(self.search_type_combo)
-        search_type_layout.addStretch()
-        left_layout.addLayout(search_type_layout)
+        # One row: search/scan box + what to search in.
+        search_row = QHBoxLayout()
+        search_row.setSpacing(theme.px(12))
 
         self.search_input = QLineEdit()
-        self.search_input.setPlaceholderText("Scan barcode identity or type to live query search...")
+        self.search_input.setPlaceholderText("Scan a barcode or type to filter...")
+        theme.add_search_icon(self.search_input)
         self.search_input.textChanged.connect(self.run_live_filter)
         self.search_input.returnPressed.connect(self.handle_scanner_return_pressed)
+        search_row.addWidget(self.search_input, stretch=1)
 
-
-
-        self.search_input.focusInEvent = lambda event: self.handle_input_focus(self.search_input, event)
-        self.search_input.installEventFilter(self)
-        left_layout.addWidget(self.search_input)
+        self.search_type_combo = QComboBox()
+        self.search_type_combo.addItems(["All Fields", "Barcode", "Medicine Name", "Active Ingredient", "Batch ID"])
+        self.search_type_combo.setMinimumWidth(theme.px(200))
+        self.search_type_combo.setToolTip("Which field to search in")
+        self.search_type_combo.currentIndexChanged.connect(self.run_live_filter)
+        search_row.addWidget(self.search_type_combo)
+        left_layout.addLayout(search_row)
 
         self.live_matches_list = QTableWidget()
         self.live_matches_list.setColumnCount(3)
@@ -141,52 +135,39 @@ class DispenseMedicationPage(QWidget):
         self.live_matches_list.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
         theme.style_table(self.live_matches_list)
         self.live_matches_list.itemClicked.connect(self.handle_table_row_selection)
-        left_layout.addWidget(self.live_matches_list)
+        left_layout.addWidget(self.live_matches_list, stretch=1)
 
-        main_layout.addWidget(left_card, stretch=5)
-
-        # Embedded touch keyboard
-        self.kb_card, kb_layout = theme.make_card(margins=(16, 14, 16, 14), role="panel")
-        kb_layout.addWidget(theme.make_label("Touch Keyboard", "field-label"))
-
-        rows = [
-            ['1', '2', '3', '4', '5', '6', '7', '8', '9', '0'],
-            ['q', 'w', 'e', 'r', 't', 'y', 'u', 'i', 'o', 'p'],
-            ['a', 's', 'd', 'f', 'g', 'h', 'j', 'k', 'l', '-'],
-            [' ', 'Clear', '⌫', '🔽']
-        ]
-        for row in rows:
-            r_lay = QHBoxLayout()
-            r_lay.setSpacing(theme.px(6))
-            for key in row:
-                btn = QPushButton(theme.key_label(key))
-                btn.setFocusPolicy(Qt.NoFocus)
-                theme.style_key(btn, action=key in ['Clear', '⌫', '🔽'])
-                btn.clicked.connect(lambda checked, k=key: self.handle_key_press(k))
-                r_lay.addWidget(btn, stretch=3 if key == ' ' else 1)
-            kb_layout.addLayout(r_lay)
-        kb_layout.addStretch()
-        main_layout.addWidget(self.kb_card, stretch=5)
-
-        self.kb_card.hide()
+        page_layout.addWidget(left_card, stretch=1)
         self.internal_stack.addWidget(page)
+
+        # The search box doubles as the barcode scanner input: focused and
+        # cleared whenever this screen is shown; stray clicks return to it.
+        self.scanner_guard = theme.ScannerFocusGuard(page, self.search_input)
 
     # =====================================================================
     # 🎴 SCREEN 1: Grid Table Selection Board (Large Readable Text)
     # =====================================================================
     def init_selection_screen(self):
         page, page_layout = theme.make_page()
-        main_layout = QHBoxLayout()
-        main_layout.setSpacing(theme.px(16))
-        page_layout.addLayout(main_layout, stretch=1)
+
+        # Navigation in the header so it is always visible.
+        another_btn = QPushButton("Back to Search")
+        theme.style(another_btn, variant="secondary")
+        another_btn.clicked.connect(lambda: self.internal_stack.setCurrentIndex(0))
+
+        finish_btn = QPushButton("Done && Close")
+        theme.style(finish_btn)
+        finish_btn.clicked.connect(self.clear_page)
+        finish_btn.clicked.connect(self.on_back_to_menu)
+
+        header, self.med_name_title, self.total_stock_lbl = theme.make_header(
+            "Medicine Name: Loading...", "Total Inventory Count: --",
+            left=another_btn, right=(finish_btn,)
+        )
+        self.med_name_title.setWordWrap(True)
+        page_layout.addLayout(header)
 
         form_card, form_layout = theme.make_card()
-
-        self.med_name_title = theme.make_label("Medicine Name: Loading...", "section")
-        form_layout.addWidget(self.med_name_title)
-
-        self.total_stock_lbl = theme.make_label("Total Inventory Count: --", "emphasis")
-        form_layout.addWidget(self.total_stock_lbl)
 
         self.batch_table = QTableWidget()
         self.batch_table.setColumnCount(5)
@@ -203,105 +184,47 @@ class DispenseMedicationPage(QWidget):
         form_layout.addWidget(self.batch_table, stretch=1)
 
         form_layout.addWidget(theme.make_label("Required Pills / Dosage Count", "field-label"))
+        qty_row = QHBoxLayout()
+        qty_row.setSpacing(theme.px(12))
         self.quantity_input = QLineEdit()
         self.quantity_input.setPlaceholderText("Type pill count to dispense...")
-        self.quantity_input.focusInEvent = lambda event: self.handle_input_focus(self.quantity_input, event)
-        self.quantity_input.installEventFilter(self)
-        form_layout.addWidget(self.quantity_input)
+        # Whole numbers only (1 - 99999).
+        self.quantity_input.setValidator(QIntValidator(1, 99999, self.quantity_input))
+        self.quantity_input.returnPressed.connect(self.execute_smart_dispense)
+        qty_row.addWidget(self.quantity_input, stretch=1)
 
         self.dispense_btn = QPushButton("Confirm && Run FIFO Allocation")
         theme.style(self.dispense_btn, variant="success")
         self.dispense_btn.clicked.connect(self.execute_smart_dispense)
-        form_layout.addWidget(self.dispense_btn)
+        qty_row.addWidget(self.dispense_btn)
+        form_layout.addLayout(qty_row)
 
-        nav_layout = QHBoxLayout()
-        nav_layout.setSpacing(theme.px(12))
-        another_btn = QPushButton("Scan New Identity")
-        theme.style(another_btn, variant="secondary")
-        another_btn.clicked.connect(lambda: self.internal_stack.setCurrentIndex(0))
-
-        finish_btn = QPushButton("Complete")
-        theme.style(finish_btn)
-        finish_btn.clicked.connect(self.clear_page)
-        finish_btn.clicked.connect(self.on_back_to_menu)
-
-        nav_layout.addWidget(another_btn, stretch=1)
-        nav_layout.addWidget(finish_btn, stretch=1)
-        form_layout.addLayout(nav_layout)
-
-        main_layout.addWidget(form_card, stretch=5)
-
-        # Numeric pad
-        self.kb_card_s2, kb_lay2 = theme.make_card(margins=(16, 14, 16, 14), role="panel")
-        kb_lay2.addWidget(theme.make_label("Numeric Pad", "field-label"))
-
-        num_grid2 = QVBoxLayout()
-        num_grid2.setSpacing(theme.px(6))
-        rows2 = [['1', '2', '3'], ['4', '5', '6'], ['7', '8', '9'], ['Clear', '0', '⌫', '🔽']]
-        for r in rows2:
-            rl = QHBoxLayout()
-            rl.setSpacing(theme.px(6))
-            for key in r:
-                btn = QPushButton(theme.key_label(key))
-                btn.setFocusPolicy(Qt.NoFocus)
-                theme.style_key(btn, action=key in ['Clear', '⌫', '🔽'])
-                btn.clicked.connect(lambda checked, k=key: self.handle_key_press(k))
-                rl.addWidget(btn)
-            num_grid2.addLayout(rl)
-        kb_lay2.addLayout(num_grid2)
-        kb_lay2.addStretch()
-        main_layout.addWidget(self.kb_card_s2, stretch=4)
-
-        self.kb_card_s2.hide()
+        page_layout.addWidget(form_card, stretch=1)
         self.internal_stack.addWidget(page)
 
     # =====================================================================
     # ⚙️ INTERACTIVE INTERFACE LOGIC & DATA PARSING
     # =====================================================================
-    def handle_input_focus(self, input_field, event):
-        for box in [self.search_input, self.quantity_input]:
-            theme.set_active(box, False)
-        self.current_focused_input = input_field
-        if event: super(QLineEdit, input_field).focusInEvent(event)
-        theme.set_active(input_field, True)
-
-    def eventFilter(self, obj, event):
-        if event.type() in [QEvent.MouseButtonPress, QEvent.MouseButtonRelease]:
-            if obj == self.search_input:
-                self.kb_card.show()
-            elif obj == self.quantity_input:
-                self.kb_card_s2.show()
-        return super().eventFilter(obj, event)
-
-    def handle_key_press(self, key):
-        if not self.current_focused_input: return
-        current_text = self.current_focused_input.text()
-        if key == '🔽':
-            if self.internal_stack.currentIndex() == 0:
-                self.kb_card.hide()
-            else:
-                self.kb_card_s2.hide()
-            return
-        if key == '⌫':
-            self.current_focused_input.setText(current_text[:-1])
-        elif key == 'Clear':
-            self.current_focused_input.clear()
-        else:
-            self.current_focused_input.setText(current_text + key)
-        self.current_focused_input.setFocus(Qt.OtherFocusReason)
-
     def run_live_filter(self):
         """ Fully optimized filter matching text against sanitized real barcodes using lookup structures """
         search_text = self.search_input.text().strip().lower()
         search_type = self.search_type_combo.currentText()
         self.live_matches_list.setRowCount(0)
 
-        if not search_text or not self.all_cached_inventory: return
+        if not self.all_cached_inventory: return
 
         matched_items = []
         for med in self.all_cached_inventory:
+            if not search_text:
+                # Empty search box: list every medicine in stock.
+                matched_items.append(med)
+                continue
             val_to_check = ""
-            if search_type == "Medicine Name":
+            if search_type == "All Fields":
+                val_to_check = " ".join(
+                    str(med[key]) for key in ("name", "barcode", "ingredient", "batch")
+                )
+            elif search_type == "Medicine Name":
                 val_to_check = med["name"]
             elif search_type == "Barcode":
                 val_to_check = med["barcode"]
@@ -329,15 +252,20 @@ class DispenseMedicationPage(QWidget):
                 except Exception:
                     pass
 
-            if clean_b not in seen_barcodes:
-                seen_barcodes.add(clean_b)
+            # One row per product: by barcode, or by name for medicines
+            # without a barcode (so they are not merged into a single row).
+            row_key = str(clean_b) if clean_b else "name:" + med["name"].strip().lower()
+            if row_key not in seen_barcodes:
+                seen_barcodes.add(row_key)
                 self.live_matches_list.insertRow(row_idx)
 
                 name_item = QTableWidgetItem(med["name"])
                 dosage_item = QTableWidgetItem(med["dosage"])
-                barcode_item = QTableWidgetItem(str(clean_b))
+                barcode_item = QTableWidgetItem(str(clean_b) if clean_b else "No barcode")
+                if not clean_b:
+                    barcode_item.setForeground(QColor(theme.C_DISABLED_TEXT))
 
-                name_item.setData(Qt.UserRole, clean_b)
+                name_item.setData(Qt.UserRole, {"barcode": clean_b, "name": med["name"]})
 
                 self.live_matches_list.setItem(row_idx, 0, name_item)
                 self.live_matches_list.setItem(row_idx, 1, dosage_item)
@@ -345,37 +273,51 @@ class DispenseMedicationPage(QWidget):
                 row_idx += 1
 
     def handle_scanner_return_pressed(self):
-        barcode = self.search_input.text().strip()
-        if barcode:
-            if self.live_matches_list.rowCount() > 0:
-                best_item = self.live_matches_list.item(0, 0)
-                barcode = best_item.data(Qt.UserRole)
-            self.kb_card.hide()
-            self.process_barcode_routing(explicit_barcode=barcode)
+        text = self.search_input.text().strip()
+        if not text:
+            return
+        # A scanned barcode that exists in stock opens that product directly.
+        if any(med["barcode"] == text for med in self.all_cached_inventory):
+            self.process_barcode_routing(explicit_barcode=text)
+            return
+        if self.live_matches_list.rowCount() > 0:
+            target = self.live_matches_list.item(0, 0).data(Qt.UserRole) or {}
+            self.process_barcode_routing(explicit_barcode=target.get("barcode"),
+                                         medicine_name=target.get("name"))
+        else:
+            # Not in the cached list: still ask Airtable for this barcode.
+            self.process_barcode_routing(explicit_barcode=text)
 
     def handle_table_row_selection(self, item):
         row = item.row()
         name_item = self.live_matches_list.item(row, 0)
-        barcode = name_item.data(Qt.UserRole)
-        if barcode:
-            self.kb_card.hide()
-            self.process_barcode_routing(explicit_barcode=barcode)
+        target = name_item.data(Qt.UserRole) or {}
+        if target.get("barcode") or target.get("name"):
+            self.process_barcode_routing(explicit_barcode=target.get("barcode"),
+                                         medicine_name=target.get("name"))
 
-    def process_barcode_routing(self, explicit_barcode=None):
-        """ Pulls batches and completely tracks against Barcode lookup arrays """
-        barcode = explicit_barcode or self.search_input.text().strip()
-        if not barcode: return
-        barcode = str(barcode).strip()
+    def process_barcode_routing(self, explicit_barcode=None, medicine_name=None):
+        """
+        Load the batches for one product. Products with a real barcode are
+        looked up by barcode; products without one by medicine name (from the
+        cached stock), so batches of different barcode-less medicines are
+        never mixed.
+        """
+        barcode = str(explicit_barcode or "").strip()
+        if not barcode and not medicine_name: return
 
-        self.scanned_barcode = barcode
+        self.scanned_barcode = barcode or "NO_BARCODE"
         self.batch_table.setRowCount(0)
 
         try:
-            self.loaded_batches = airtable_api.find_all_batches_by_barcode(barcode)
+            self.loaded_batches = airtable_api.find_all_batches_by_barcode(barcode) if barcode else []
 
             if not self.loaded_batches and self.all_cached_inventory:
+                wanted_name = str(medicine_name or "").strip().lower()
                 for item in self.all_cached_inventory:
-                    if item['barcode'] == barcode:
+                    matches = (item['barcode'] == barcode) if barcode else \
+                        (not item['barcode'] and item['name'].strip().lower() == wanted_name)
+                    if matches:
                         self.loaded_batches.append({
                             "id": item["id"],
                             "medicine_name": item["name"],
@@ -385,12 +327,16 @@ class DispenseMedicationPage(QWidget):
                         })
 
             if not self.loaded_batches:
-                QMessageBox.warning(self, "No Stock", f"No medication records found matching code: {barcode}")
+                QMessageBox.warning(self, "No Stock",
+                                    f"No medication records found matching: {barcode or medicine_name}")
                 return
+            self.loaded_batches.sort(key=lambda b: str(b["expiry_date"]))
 
-            self.med_name_title.setText(f"Medication Type: {self.loaded_batches[0]['medicine_name']}")
+            self.med_name_title.setText(str(self.loaded_batches[0]['medicine_name']))
             total_pills = sum(int(b['current_quantity']) for b in self.loaded_batches)
-            self.total_stock_lbl.setText(f"Total Available Cloud Count: {total_pills} Pills")
+            self.total_stock_lbl.setText(
+                f"{total_pills} pills available in {len(self.loaded_batches)} batch(es). "
+                "Tick batches to choose them yourself, or leave all unticked for automatic FIFO.")
 
             for idx, b in enumerate(self.loaded_batches):
                 self.batch_table.insertRow(idx)
@@ -406,7 +352,20 @@ class DispenseMedicationPage(QWidget):
                 batch_item = QTableWidgetItem(str(b['batch_number']))
                 expiry_item = QTableWidgetItem(str(b['expiry_date']))
                 qty_item = QTableWidgetItem(str(b['current_quantity']))
-                status_item = QTableWidgetItem("Expires First" if idx == 0 else "Normal")
+                # Honest status: an expired batch is labelled Expired (red),
+                # whatever its position in the FIFO order.
+                left = days_until(b['expiry_date'])
+                if left is not None and left < 0:
+                    status_text, status_colour = "Expired", theme.C_DANGER
+                elif idx == 0:
+                    status_text, status_colour = "Expires first", theme.C_WARNING
+                else:
+                    status_text, status_colour = "In stock", theme.C_SUCCESS
+                status_item = QTableWidgetItem(status_text)
+                status_font = status_item.font()
+                status_font.setBold(True)
+                status_item.setFont(status_font)
+                status_item.setForeground(QColor(status_colour))
 
                 batch_item.setData(Qt.UserRole, b)
 
@@ -416,7 +375,8 @@ class DispenseMedicationPage(QWidget):
                 self.batch_table.setItem(idx, 4, status_item)
 
             self.internal_stack.setCurrentIndex(1)
-            self.handle_input_focus(self.quantity_input, None)
+            self.quantity_input.clear()
+            self.quantity_input.setFocus(Qt.OtherFocusReason)
 
         except Exception as e:
             print(f"Error packing selection grid tables: {e}")
@@ -487,9 +447,7 @@ class DispenseMedicationPage(QWidget):
 
             QMessageBox.information(self, "Transaction Approved",
                                     f"Successfully processed {requested_qty} pills using Hybrid Allocation.")
-            self.kb_card_s2.hide()
             self.preload_inventory_cache()
-            self.internal_stack.setCurrentIndex(0)
             self.clear_page()
 
         except ValueError:
@@ -499,9 +457,8 @@ class DispenseMedicationPage(QWidget):
         self.search_input.clear()
         self.quantity_input.clear()
         self.batch_table.setRowCount(0)
-        self.live_matches_list.setRowCount(0)
         self.scanned_barcode = ""
         self.loaded_batches = []
-        self.kb_card.hide()
-        self.kb_card_s2.hide()
         self.internal_stack.setCurrentIndex(0)
+        # Back to the full list of medicines in stock.
+        self.run_live_filter()

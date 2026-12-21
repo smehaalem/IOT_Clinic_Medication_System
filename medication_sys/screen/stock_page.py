@@ -6,13 +6,13 @@ sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.append(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 
 from PyQt5.QtWidgets import (
-    QWidget, QVBoxLayout, QHBoxLayout, QLabel, QLineEdit,
-    QPushButton, QFrame, QMessageBox, QStackedWidget, QDateEdit, QSpinBox,
-    QDialog, QListWidget, QListWidgetItem, QComboBox
+    QWidget, QVBoxLayout, QHBoxLayout, QLineEdit,
+    QPushButton, QMessageBox, QStackedWidget, QDateEdit, QSpinBox,
+    QDialog, QListWidget, QListWidgetItem, QComboBox, QTableWidget,
+    QTableWidgetItem, QHeaderView
 )
 
-from PyQt5.QtCore import Qt, QDate, QEvent
-from PyQt5.QtGui import QCursor
+from PyQt5.QtCore import Qt, QDate
 import airtable_api
 import app_theme as theme
 
@@ -23,6 +23,7 @@ class BatchSelectionDialog(QDialog):
     def __init__(self, batches, parent=None):
         super().__init__(parent)
         self.setWindowTitle("Product Batches Detected")
+        theme.prepare_dialog(self)
         self.setMinimumWidth(theme.px(620))
         self.selected_batch = None
         self.action_type = None  # "edit" or "new"
@@ -33,12 +34,14 @@ class BatchSelectionDialog(QDialog):
 
         layout.addWidget(theme.make_label("Multiple Batches Found", "title"))
         layout.addWidget(theme.make_label(
-            "We found existing batches for this medicine.\nSelect a batch to EDIT or choose to create a NEW one:",
+            "This medicine already has batches in stock. Tap a batch and press Edit "
+            "(or double-tap it), or create a new batch.",
             "subtitle", word_wrap=True
         ))
 
         self.list_widget = QListWidget()
-        self.list_widget.setMinimumHeight(theme.px(220))
+        self.list_widget.setMinimumHeight(theme.px(180))
+        self.list_widget.itemDoubleClicked.connect(lambda _item: self.on_edit_clicked())
 
         for b in batches:
             item_text = f"Batch: {b['batch_number']}   |   Exp: {b['expiry_date']}   |   {b['current_quantity']} pills"
@@ -50,6 +53,10 @@ class BatchSelectionDialog(QDialog):
         btn_layout = QHBoxLayout()
         btn_layout.setSpacing(theme.px(12))
 
+        cancel_btn = QPushButton("Cancel")
+        theme.style(cancel_btn, variant="secondary")
+        cancel_btn.clicked.connect(self.reject)
+
         edit_btn = QPushButton("Edit Selected")
         theme.style(edit_btn, variant="secondary")
         edit_btn.clicked.connect(self.on_edit_clicked)
@@ -58,6 +65,7 @@ class BatchSelectionDialog(QDialog):
         theme.style(new_batch_btn, variant="success")
         new_batch_btn.clicked.connect(self.on_new_clicked)
 
+        btn_layout.addWidget(cancel_btn)
         btn_layout.addWidget(edit_btn)
         btn_layout.addWidget(new_batch_btn)
         layout.addLayout(btn_layout)
@@ -78,15 +86,18 @@ class BatchSelectionDialog(QDialog):
 
 class MedicationManagementPage(QWidget):
     """
-    Modern Restock Controller supporting BOTH Barcode Scanning and Medicine Name Verification.
+    Restock controller supporting BOTH barcode scanning and medicine-name verification.
+
+    The scan page lists the medicines already in stock and filters them as
+    the user types or scans; the input has focus whenever the page opens.
     """
 
     def __init__(self, parent=None, on_back_to_menu=None):
         super().__init__(parent)
         self.on_back_to_menu = on_back_to_menu
         self.current_user_record_id = None
-        self.current_focused_input = None
         self.existing_record_id = None
+        self.known_medicines = []
 
         self.internal_stack = QStackedWidget(self)
 
@@ -104,80 +115,125 @@ class MedicationManagementPage(QWidget):
 
     def init_scan_page(self):
         page, page_layout = theme.make_page()
-        main_layout = QHBoxLayout()
-        main_layout.setSpacing(theme.px(16))
-        page_layout.addLayout(main_layout, stretch=1)
 
         left_card, left_layout = theme.make_card()
 
         header_layout = QHBoxLayout()
-        title = theme.make_label("Stock Ingestion", "title")
+        title, _, _ = theme.make_title_block(
+            "Add / Restock Medicine", "Scan a barcode, search by name, or tap a medicine below.",
+            "plus-box")
 
         back_btn = QPushButton("Back to Menu")
         theme.style(back_btn, variant="secondary")
-        back_btn.clicked.connect(self.clear_all_fields)
+        back_btn.clicked.connect(lambda: self.clear_all_fields(refresh=False))
         back_btn.clicked.connect(self.on_back_to_menu)
-        header_layout.addWidget(title)
-        header_layout.addStretch()
-        header_layout.addWidget(back_btn)
+        header_layout.addWidget(title, 1)
+        header_layout.addWidget(back_btn, 0, Qt.AlignTop)
         left_layout.addLayout(header_layout)
-        left_layout.addWidget(theme.make_label(
-            "Scan a product barcode, or search by medicine name for products without one.",
-            "subtitle", word_wrap=True
-        ))
-
-        left_layout.addSpacing(theme.px(6))
 
         # Verification type: barcode or medicine name (for products without a barcode)
-        left_layout.addWidget(theme.make_label("Verification Method", "field-label"))
+        mode_row = QHBoxLayout()
+        mode_row.setSpacing(theme.px(12))
+        mode_row.addWidget(theme.make_label("Verification Method", "field-label"))
         self.verification_mode_combo = QComboBox()
         self.verification_mode_combo.addItems(["Search by Barcode", "Search by Medicine Name"])
         self.verification_mode_combo.currentIndexChanged.connect(self.update_scan_placeholder)
-        left_layout.addWidget(self.verification_mode_combo)
+        mode_row.addWidget(self.verification_mode_combo, stretch=1)
+        left_layout.addLayout(mode_row)
 
         self.input_label = theme.make_label("Scan Product Barcode Identity:", "field-label")
         left_layout.addWidget(self.input_label)
 
+        input_row = QHBoxLayout()
+        input_row.setSpacing(theme.px(12))
         self.barcode_input = QLineEdit()
         self.barcode_input.setPlaceholderText("Scan barcode or enter digits manually...")
-        self.barcode_input.focusInEvent = lambda event: self.handle_input_focus(self.barcode_input, event)
+        theme.add_search_icon(self.barcode_input, "scan")
         self.barcode_input.returnPressed.connect(self.check_input_source)
-        left_layout.addWidget(self.barcode_input)
+        self.barcode_input.textChanged.connect(self.filter_known_medicines)
+        input_row.addWidget(self.barcode_input, stretch=1)
 
-        left_layout.addSpacing(theme.px(4))
         search_btn = QPushButton("Verify Cloud && Smart Fill")
         theme.style(search_btn)
         search_btn.clicked.connect(self.check_input_source)
-        left_layout.addWidget(search_btn)
-        left_layout.addStretch()
+        input_row.addWidget(search_btn)
+        left_layout.addLayout(input_row)
 
-        main_layout.addWidget(left_card, stretch=5)
+        # Medicines already in stock, filtered live by the input above.
+        self.known_table = QTableWidget(0, 3)
+        self.known_table.setHorizontalHeaderLabels(["Medicine Name", "Strength", "Barcode"])
+        self.known_table.setSelectionBehavior(QTableWidget.SelectRows)
+        self.known_table.setEditTriggers(QTableWidget.NoEditTriggers)
+        self.known_table.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.known_table.setVerticalScrollMode(QTableWidget.ScrollPerPixel)
+        self.known_table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        theme.style_table(self.known_table)
+        self.known_table.itemClicked.connect(self.handle_known_medicine_selected)
+        left_layout.addWidget(self.known_table, stretch=1)
 
-        # Numeric entry pad
-        self.kb_card, kb_layout = theme.make_card(margins=(16, 14, 16, 14), role="panel")
-        kb_layout.addWidget(theme.make_label("Entry Pad", "field-label"))
-
-        num_grid = QVBoxLayout()
-        num_grid.setSpacing(theme.px(6))
-        rows = [['1', '2', '3'], ['4', '5', '6'], ['7', '8', '9'], ['Clear', '0', '⌫', '🔽']]
-        for row in rows:
-            r_lay = QHBoxLayout()
-            r_lay.setSpacing(theme.px(6))
-            for k in row:
-                btn = QPushButton(theme.key_label(k))
-                btn.setFocusPolicy(Qt.NoFocus)
-                theme.style_key(btn, action=k in ['Clear', '⌫', '🔽'])
-                btn.clicked.connect(lambda checked, key=k: self.handle_key_press(key))
-                r_lay.addWidget(btn)
-            num_grid.addLayout(r_lay)
-        kb_layout.addLayout(num_grid)
-        kb_layout.addStretch()
-
-        main_layout.addWidget(self.kb_card, stretch=4)
-        self.kb_card.hide()
-        self.barcode_input.installEventFilter(self)
-
+        page_layout.addWidget(left_card, stretch=1)
         self.internal_stack.addWidget(page)
+
+        # The barcode box doubles as the scanner input: focused and cleared
+        # whenever this page is shown; stray clicks return focus to it.
+        self.scanner_guard = theme.ScannerFocusGuard(page, self.barcode_input)
+
+    def refresh_known_medicines(self):
+        """Load one row per product currently in the stock table."""
+        self.known_medicines = []
+        try:
+            if getattr(airtable_api, 'stock_table', None) is None:
+                return
+            seen = set()
+            for r in airtable_api.stock_table.all():
+                fields = r.fields if hasattr(r, 'fields') else r.get('fields', {})
+                name = airtable_api.safe_extract(fields.get("Medicine Name"), str)
+                if not name:
+                    continue
+                barcode = airtable_api.clean_barcode_value(
+                    fields.get("Barcode lookup") or fields.get("Barcode"))
+                key = barcode or "name:" + name.strip().lower()
+                if key in seen:
+                    continue
+                seen.add(key)
+                self.known_medicines.append({
+                    "name": name,
+                    "barcode": barcode,
+                    "dosage": airtable_api.safe_extract(fields.get("Dosage"), str),
+                })
+            self.known_medicines.sort(key=lambda m: m["name"].lower())
+        except Exception as e:
+            print(f"Error loading known medicines: {e}")
+        finally:
+            self.filter_known_medicines()
+
+    def filter_known_medicines(self):
+        query = self.barcode_input.text().strip().lower()
+        self.known_table.setRowCount(0)
+        for med in self.known_medicines:
+            if query and query not in med["name"].lower() and query not in med["barcode"].lower():
+                continue
+            row = self.known_table.rowCount()
+            self.known_table.insertRow(row)
+            name_item = QTableWidgetItem(med["name"])
+            name_item.setData(Qt.UserRole, med)
+            self.known_table.setItem(row, 0, name_item)
+            self.known_table.setItem(row, 1, QTableWidgetItem(med["dosage"]))
+            self.known_table.setItem(row, 2, QTableWidgetItem(med["barcode"] or "No barcode"))
+
+    def handle_known_medicine_selected(self, item):
+        med = self.known_table.item(item.row(), 0).data(Qt.UserRole)
+        if not med:
+            return
+        # Same checks as typing/scanning: by barcode when the product has
+        # one, otherwise by medicine name.
+        if med["barcode"]:
+            self.verification_mode_combo.setCurrentIndex(0)
+            self.barcode_input.setText(med["barcode"])
+        else:
+            self.verification_mode_combo.setCurrentIndex(1)
+            self.barcode_input.setText(med["name"])
+        self.check_input_source()
 
     def update_scan_placeholder(self):
         """ يغير التعليمات والنصوص بناءً على خيار المستخدم (اسم أو باركود) """
@@ -190,40 +246,33 @@ class MedicationManagementPage(QWidget):
 
     def init_form_page(self):
         page, page_layout = theme.make_page()
-        main_layout = QHBoxLayout()
-        main_layout.setSpacing(theme.px(16))
-        page_layout.addLayout(main_layout, stretch=1)
+
+        # Navigation in the header so it is always visible.
+        cancel_btn = QPushButton("Cancel && Go Back")
+        theme.style(cancel_btn, variant="secondary")
+        cancel_btn.clicked.connect(lambda: self.internal_stack.setCurrentIndex(0))
+
+        header, self.form_title, _ = theme.make_header(
+            "Register New Medication Stock", left=cancel_btn
+        )
+        page_layout.addLayout(header)
 
         form_card, form_layout = theme.make_card()
 
-        self.form_title = theme.make_label("Register New Medication Stock", "section")
-        form_layout.addWidget(self.form_title)
-
         self.name_input = QLineEdit()
-        self.name_input.focusInEvent = lambda event: self.handle_input_focus(self.name_input, event)
-
         self.category_input = QLineEdit()
-        self.category_input.focusInEvent = lambda event: self.handle_input_focus(self.category_input, event)
-
         self.ingredient_input = QLineEdit()
-        self.ingredient_input.focusInEvent = lambda event: self.handle_input_focus(self.ingredient_input, event)
-
         self.dosage_input = QLineEdit()
-        self.dosage_input.focusInEvent = lambda event: self.handle_input_focus(self.dosage_input, event)
-
         self.batch_input = QLineEdit()
-        self.batch_input.focusInEvent = lambda event: self.handle_input_focus(self.batch_input, event)
 
         self.expiry_input = QDateEdit()
         self.expiry_input.setCalendarPopup(True)
         self.expiry_input.setDate(QDate.currentDate())
-        self.expiry_input.focusInEvent = lambda event: self.handle_input_focus(self.expiry_input, event)
 
         self.quantity_input = QSpinBox()
         self.quantity_input.setRange(1, 5000)
-        self.quantity_input.focusInEvent = lambda event: self.handle_input_focus(self.quantity_input, event)
 
-        # Two columns so the whole form fits a 1366x768 screen without scrolling.
+        # Two columns so the whole form fits without scrolling.
         fields_grid, _ = theme.form_grid([
             ("Medicine Name", self.name_input),
             ("Category", self.category_input),
@@ -236,124 +285,19 @@ class MedicationManagementPage(QWidget):
         form_layout.addLayout(fields_grid)
         form_layout.addStretch()
 
-        actions = QHBoxLayout()
-        actions.setSpacing(theme.px(12))
-
-        cancel_btn = QPushButton("Cancel && Go Back")
-        theme.style(cancel_btn, variant="secondary")
-        cancel_btn.clicked.connect(lambda: self.internal_stack.setCurrentIndex(0))
-
         self.submit_med_btn = QPushButton("Commit New Stock to Cloud")
         theme.style(self.submit_med_btn, variant="success")
         self.submit_med_btn.clicked.connect(self.save_medication)
+        form_layout.addWidget(self.submit_med_btn)
 
-        actions.addWidget(cancel_btn, stretch=1)
-        actions.addWidget(self.submit_med_btn, stretch=2)
-        form_layout.addLayout(actions)
-
-        main_layout.addWidget(form_card, stretch=5)
-
-        self.kb_full_card, kb_full_card_layout = theme.make_card(margins=(16, 14, 16, 14), role="panel")
-        kb_full_card_layout.addWidget(theme.make_label("Touch Keyboard", "field-label"))
-
-        keyboard_widget = QWidget()
-        keyboard_lay = QVBoxLayout(keyboard_widget)
-        keyboard_lay.setContentsMargins(0, 0, 0, 0)
-        keyboard_lay.setSpacing(theme.px(6))
-
-        rows = [
-            ['1', '2', '3', '4', '5', '6', '7', '8', '9', '0'],
-            ['q', 'w', 'e', 'r', 't', 'y', 'u', 'i', 'o', 'p'],
-            ['a', 's', 'd', 'f', 'g', 'h', 'j', 'k', 'l', '-'],
-            ['z', 'x', 'c', 'v', 'b', 'n', 'm', ' ', 'Clear', '⌫', '🔽']
-        ]
-        for row in rows:
-            r_lay = QHBoxLayout()
-            r_lay.setSpacing(theme.px(6))
-            for key in row:
-                btn = QPushButton(theme.key_label(key))
-                btn.setFocusPolicy(Qt.NoFocus)
-                theme.style_key(btn, action=key in ['Clear', '⌫', '🔽', ' '])
-                btn.clicked.connect(lambda checked, k=key: self.handle_key_press(k))
-                r_lay.addWidget(btn)
-            keyboard_lay.addLayout(r_lay)
-        kb_full_card_layout.addWidget(keyboard_widget)
-        kb_full_card_layout.addStretch()
-
-        main_layout.addWidget(self.kb_full_card, stretch=5)
-        self.kb_full_card.hide()
-
-        self.name_input.installEventFilter(self)
-        self.category_input.installEventFilter(self)
-        self.ingredient_input.installEventFilter(self)
-        self.dosage_input.installEventFilter(self)
-        self.batch_input.installEventFilter(self)
-        self.expiry_input.installEventFilter(self)
-        self.quantity_input.installEventFilter(self)
-
+        page_layout.addWidget(form_card, stretch=1)
         self.internal_stack.addWidget(page)
 
-    def handle_input_focus(self, input_field, event):
-        for box in [self.barcode_input, self.name_input, self.category_input, self.ingredient_input, self.dosage_input,
-                    self.batch_input, self.expiry_input, self.quantity_input]:
-            theme.set_active(box, False)
-
-        self.current_focused_input = input_field
-
-        if event:
-            if isinstance(input_field, QLineEdit):
-                super(QLineEdit, input_field).focusInEvent(event)
-            elif isinstance(input_field, QSpinBox):
-                super(QSpinBox, input_field).focusInEvent(event)
-            elif isinstance(input_field, QDateEdit):
-                super(QDateEdit, input_field).focusInEvent(event)
-
-        theme.set_active(input_field, True)
-
-    def eventFilter(self, obj, event):
-        if event.type() in [QEvent.MouseButtonPress, QEvent.MouseButtonRelease]:
-            if obj == self.barcode_input:
-                self.kb_card.show()
-            elif obj in [self.name_input, self.category_input, self.ingredient_input, self.dosage_input,
-                         self.batch_input, self.expiry_input, self.quantity_input]:
-                if hasattr(obj, 'isEnabled') and not obj.isEnabled():
-                    return super().eventFilter(obj, event)
-                self.kb_full_card.show()
-        return super().eventFilter(obj, event)
-
-    def handle_key_press(self, key):
-        if not self.current_focused_input: return
-
-        if key == '🔽':
-            if self.internal_stack.currentIndex() == 0:
-                self.kb_card.hide()
-            else:
-                self.kb_full_card.hide()
-            return
-
-        if isinstance(self.current_focused_input, QSpinBox):
-            current_val = str(self.current_focused_input.value())
-            if key == '⌫':
-                new_val = current_val[:-1]
-                self.current_focused_input.setValue(int(new_val) if new_val and new_val != '-' else 1)
-            elif key == 'Clear':
-                self.current_focused_input.setValue(1)
-            elif key.isdigit():
-                if current_val == "1" and key != "0":
-                    self.current_focused_input.setValue(int(key))
-                else:
-                    self.current_focused_input.setValue(int(current_val + key))
-
-        elif isinstance(self.current_focused_input, QLineEdit):
-            current_text = self.current_focused_input.text()
-            if key == '⌫':
-                self.current_focused_input.setText(current_text[:-1])
-            elif key == 'Clear':
-                self.current_focused_input.clear()
-            else:
-                self.current_focused_input.setText(current_text + key)
-
-        self.current_focused_input.setFocus(Qt.OtherFocusReason)
+    @staticmethod
+    def focus_field(widget):
+        widget.setFocus(Qt.OtherFocusReason)
+        if isinstance(widget, QSpinBox):
+            widget.selectAll()
 
     def check_input_source(self):
         """ يوجه عملية الفحص إما عن طريق الباركود أو عن طريق اسم الدواء الصريح """
@@ -372,7 +316,6 @@ class MedicationManagementPage(QWidget):
     def check_by_medicine_name(self, med_name):
         """ فحص ذكي في Airtable عن طريق اسم الدواء وملء البيانات تلقائياً """
         try:
-            self.kb_card.hide()
             formula = f"LOWER({{Medicine Name}}) = LOWER('{med_name}')"
             records = airtable_api.stock_table.all(formula=formula)
 
@@ -414,7 +357,7 @@ class MedicationManagementPage(QWidget):
                         self.form_title.setText("Edit / Correct Batch Details")
                         self.submit_med_btn.setText("Update Existing Batch Record")
                         self.internal_stack.setCurrentIndex(1)
-                        self.handle_input_focus(self.quantity_input, None)
+                        self.focus_field(self.quantity_input)
 
                     elif dialog.action_type == "new":
                         self.existing_record_id = None
@@ -441,7 +384,7 @@ class MedicationManagementPage(QWidget):
                         self.form_title.setText("Register New Product Batch (Smart Fill)")
                         self.submit_med_btn.setText("Commit New Stock to Cloud")
                         self.internal_stack.setCurrentIndex(1)
-                        self.handle_input_focus(self.batch_input, None)
+                        self.focus_field(self.batch_input)
             else:
                 # إذا كان الدواء جديد كلياً وبدون باركود
                 self.existing_record_id = None
@@ -461,7 +404,7 @@ class MedicationManagementPage(QWidget):
                 self.form_title.setText("Ingest New Medicine Type")
                 self.submit_med_btn.setText("Commit New Stock to Cloud")
                 self.internal_stack.setCurrentIndex(1)
-                self.handle_input_focus(self.category_input, None)
+                self.focus_field(self.category_input)
 
         except Exception as e:
             print(f"Error checking medicine name: {e}")
@@ -469,7 +412,6 @@ class MedicationManagementPage(QWidget):
     def check_barcode(self, explicit_barcode=None):
         barcode = explicit_barcode or self.barcode_input.text().strip()
         try:
-            self.kb_card.hide()
             existing_batches = airtable_api.find_all_batches_by_barcode(barcode)
 
             if existing_batches:
@@ -498,7 +440,7 @@ class MedicationManagementPage(QWidget):
                         self.form_title.setText("Edit / Correct Batch Details")
                         self.submit_med_btn.setText("Update Existing Batch Record")
                         self.internal_stack.setCurrentIndex(1)
-                        self.handle_input_focus(self.quantity_input, None)
+                        self.focus_field(self.quantity_input)
 
                     elif dialog.action_type == "new":
                         self.existing_record_id = None
@@ -525,7 +467,7 @@ class MedicationManagementPage(QWidget):
                         self.form_title.setText("Register New Product Batch (Smart Fill)")
                         self.submit_med_btn.setText("Commit New Stock to Cloud")
                         self.internal_stack.setCurrentIndex(1)
-                        self.handle_input_focus(self.batch_input, None)
+                        self.focus_field(self.batch_input)
             else:
                 self.existing_record_id = None
                 self.name_input.clear()
@@ -544,7 +486,7 @@ class MedicationManagementPage(QWidget):
                 self.form_title.setText("Ingest New Medicine")
                 self.submit_med_btn.setText("Commit New Stock to Cloud")
                 self.internal_stack.setCurrentIndex(1)
-                self.handle_input_focus(self.name_input, None)
+                self.focus_field(self.name_input)
 
         except Exception as e:
             print(f"Error during check barcode: {e}")
@@ -593,7 +535,7 @@ class MedicationManagementPage(QWidget):
     def json(self):
         return {}
 
-    def clear_all_fields(self):
+    def clear_all_fields(self, refresh=True):
         self.barcode_input.clear()
         self.name_input.clear()
         self.name_input.setEnabled(True)
@@ -610,8 +552,6 @@ class MedicationManagementPage(QWidget):
         self.existing_record_id = None
         self.verification_mode_combo.setCurrentIndex(0)
         self.internal_stack.setCurrentIndex(0)
-
-        if hasattr(self, 'kb_card'): self.kb_card.hide()
-        if hasattr(self, 'kb_full_card'): self.kb_full_card.hide()
-
-        self.handle_input_focus(self.barcode_input, None)
+        if refresh:
+            self.refresh_known_medicines()
+        self.scanner_guard.focus_scanner()

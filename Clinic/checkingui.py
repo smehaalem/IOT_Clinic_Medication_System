@@ -1,34 +1,36 @@
-import sys
-import os
 from PyQt5.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLineEdit, QMessageBox, QStackedWidget
 )
-from PyQt5.QtCore import Qt, QEvent
+from PyQt5.QtCore import Qt
 
 import kiosk_theme as theme
 from patient_repository import PatientRepository, PatientLookupError, clean_value
 
 
-# (Airtable field, display label, full width) shown on the Check-In profile.
+# (Airtable field, display label) shown on the Check-In profile.
 CHECKIN_PROFILE_FIELDS = [
-    ("Personal ID", "Personal ID", False),
-    ("Name", "Full Name", False),
-    ("Language", "Language", False),
-    ("Date of Birth", "Date of Birth", False),
-    ("Phone", "Phone", False),
-    ("Gender", "Gender", False),
-    ("ID Type", "ID Type", False),
-    ("City \ Unhoused", "City / Unhoused", False),
-    ("Referred by", "Referred by", False),
-    ("Emergy contact", "Emergency Contact", True),
-    ("Notes", "Notes", True),
+    ("Personal ID", "Personal ID"),
+    ("Name", "Full Name"),
+    ("Language", "Language"),
+    ("Date of Birth", "Date of Birth"),
+    ("Phone", "Phone"),
+    ("Gender", "Gender"),
+    ("ID Type", "ID Type"),
+    ("City \\ Unhoused", "City / Unhoused"),
+    ("Referred by", "Referred by"),
+    ("Emergy contact", "Emergency Contact"),
+    ("Notes", "Notes"),
 ]
 
 
 class CheckinScreen(QWidget):
     """
-    Patient Check-In terminal.
-    Optimized for Raspberry Pi touch displays and keyboard-wedge QR/barcode scanners.
+    Patient Check-In terminal (read-only).
+
+    Screen 0 waits for a scan: the hidden scanner field has focus as soon as
+    the screen opens, and any click outside the manual ID field sends focus
+    back to it. Screen 1 shows the patient's details until a navigation
+    button is pressed (no timers, no printing).
     """
 
     def __init__(self, stack):
@@ -47,51 +49,45 @@ class CheckinScreen(QWidget):
 
         self.kiosk_stack.setCurrentIndex(0)
 
-        # Keep keyboard focus on the hidden scanner field while on the scan view.
-        self.installEventFilter(self)
-
-    def showEvent(self, event):
-        """Focus the scanner field as soon as the screen is shown."""
-        super().showEvent(event)
-        self.prepare_for_scan()
-
     # =====================================================================
     # SCREEN 0: Scan / type Personal ID
     # =====================================================================
     def init_search_view(self):
         view, layout = theme.make_page()
-        layout.setAlignment(Qt.AlignHCenter | Qt.AlignTop)
+        self.search_view = view
 
-        card, form_layout = theme.make_card(margins=(32, 26, 32, 26))
-        card.setMaximumWidth(theme.px(760))
+        card, form_layout = theme.make_card(margins=(28, 24, 28, 24))
+        card.setMaximumWidth(theme.px(680))
+        card.setMinimumWidth(theme.px(560))
+        theme.add_shadow(card)
 
-        form_layout.addWidget(theme.make_label("Patient Check-In", "title"))
-        form_layout.addWidget(theme.make_label(
-            "Scan your patient card, or type your Personal ID or full name below.",
+        heading = theme.make_label("Patient Check-In", "title")
+        heading.setAlignment(Qt.AlignCenter)
+        form_layout.addWidget(heading)
+        intro = theme.make_label(
+            "Hold your patient card under the scanner, or type your Personal ID or full name.",
             "subtitle", word_wrap=True
-        ))
+        )
+        intro.setAlignment(Qt.AlignCenter)
+        form_layout.addWidget(intro)
+        form_layout.addSpacing(theme.px(4))
 
         # Hidden field that receives scanner input (the scanner types like a
-        # keyboard and sends Enter).
-        self.hidden_qr_input = QLineEdit()
-        self.hidden_qr_input.setProperty("role", "scanner")
-        self.hidden_qr_input.setFixedSize(1, 1)
-        self.hidden_qr_input.returnPressed.connect(self.process_hardware_scan_trigger)
-        form_layout.addWidget(self.hidden_qr_input)
+        # keyboard and sends Enter). Not in the layout, so it takes no space.
+        self.hidden_qr_input = theme.make_hidden_scanner(view, self.process_hardware_scan_trigger)
 
         scan_ready = theme.make_status_label()
-        theme.set_status(scan_ready, "Ready to scan - hold your card under the scanner.", "info")
+        theme.set_status(scan_ready, "Scanner ready", "info")
+        scan_ready.setAlignment(Qt.AlignCenter)
         form_layout.addWidget(scan_ready)
 
-        form_layout.addSpacing(theme.px(4))
         form_layout.addWidget(theme.make_label("PERSONAL ID OR FULL NAME", "field-label"))
 
         self.id_input = QLineEdit()
-        self.id_input.setPlaceholderText("e.g. 100234")
+        self.id_input.setPlaceholderText("e.g. 100234 or Dana Levi")
+        theme.add_search_icon(self.id_input, "id-card")
         self.id_input.returnPressed.connect(self.process_manual_check_trigger)
         form_layout.addWidget(self.id_input)
-
-        form_layout.addSpacing(theme.px(6))
 
         btn_layout = QHBoxLayout()
         btn_layout.setSpacing(theme.px(12))
@@ -111,6 +107,10 @@ class CheckinScreen(QWidget):
         layout.addStretch(2)
         self.kiosk_stack.addWidget(view)
 
+        # Zero-click scanning: focus the hidden scanner field whenever this
+        # view is shown, and snap back to it after stray clicks.
+        self.scanner_guard = theme.ScannerFocusGuard(view, self.hidden_qr_input)
+
     # =====================================================================
     # SCREEN 1: Read-only patient profile
     # =====================================================================
@@ -123,54 +123,36 @@ class CheckinScreen(QWidget):
         close_action_btn = theme.make_button("Done && Close")
         close_action_btn.clicked.connect(self.exit_patient_kiosk_context)
 
+        # Navigation lives in the header so it is always visible.
         header, self.welcome_title, _ = theme.make_header(
-            "Welcome Back!", right=(back_to_scan_btn, close_action_btn)
+            "Welcome Back!", left=back_to_scan_btn, right=(close_action_btn,)
         )
+        self.welcome_title.setWordWrap(True)
         outer_layout.addLayout(header)
 
         self.profile_view = theme.ProfileView(CHECKIN_PROFILE_FIELDS)
-        labels = self.profile_view.labels
-        self.lbl_id = labels["Personal ID"]
-        self.lbl_name = labels["Name"]
-        self.lbl_lang = labels["Language"]
-        self.lbl_dob = labels["Date of Birth"]
-        self.lbl_phone = labels["Phone"]
-        self.lbl_gender = labels["Gender"]
-        self.lbl_type = labels["ID Type"]
-        self.lbl_emergency = labels["Emergy contact"]
-        self.lbl_city = labels["City \ Unhoused"]
-        self.lbl_referred = labels["Referred by"]
-        self.lbl_notes = labels["Notes"]
-
         outer_layout.addWidget(self.profile_view, stretch=1)
         self.kiosk_stack.addWidget(view)
 
     # =====================================================================
-    # LOOKUP & NAVIGATION (behaviour unchanged)
+    # LOOKUP & NAVIGATION
     # =====================================================================
-    def eventFilter(self, obj, event):
-        if self.kiosk_stack.currentIndex() == 0:
-            if event.type() in [QEvent.MouseButtonPress, QEvent.MouseButtonRelease, QEvent.WindowActivate]:
-                if not self.id_input.hasFocus():
-                    self.hidden_qr_input.setFocus(Qt.OtherFocusReason)
-        return super().eventFilter(obj, event)
-
     def prepare_for_scan(self):
+        """Reset the scan view: clear both inputs and focus the scanner."""
         self.id_input.clear()
-        self.hidden_qr_input.clear()
-        self.hidden_qr_input.setFocus(Qt.OtherFocusReason)
-        self.hidden_qr_input.activateWindow()
+        self.scanner_guard.focus_scanner(clear=True)
 
     def process_hardware_scan_trigger(self):
         # Scanned cards contain only the raw Personal ID: match it exactly.
         scanned_data = self.hidden_qr_input.text().strip()
+        self.hidden_qr_input.clear()
         if scanned_data:
             self.execute_database_verification_query(target_id=scanned_data, allow_name=False)
 
     def process_manual_check_trigger(self):
         manual_id = self.id_input.text().strip()
         if not manual_id:
-            QMessageBox.warning(self, "Input Required", "Please type your Personal ID card identity digits.")
+            QMessageBox.warning(self, "Input Required", "Please type your Personal ID or full name.")
             return
         self.execute_database_verification_query(target_id=manual_id, allow_name=True)
 
@@ -219,22 +201,9 @@ class CheckinScreen(QWidget):
 
         fields = record.get('fields', {}) or {}
         self.welcome_title.setText(f"Welcome, {clean_value(fields.get('Name')) or 'Patient'}!")
-
-        self.lbl_id.setText(clean_value(fields.get('Personal ID')) or '-')
-        self.lbl_name.setText(clean_value(fields.get('Name')) or '-')
-        self.lbl_lang.setText(clean_value(fields.get('Language')) or '-')
-        self.lbl_dob.setText(clean_value(fields.get('Date of Birth')) or '-')
-        self.lbl_phone.setText(clean_value(fields.get('Phone')) or '-')
-        self.lbl_gender.setText(clean_value(fields.get('Gender')) or '-')
-        self.lbl_type.setText(clean_value(fields.get('ID Type')) or '-')
-        self.lbl_emergency.setText(clean_value(fields.get('Emergy contact')) or '-')
-        self.lbl_city.setText(clean_value(fields.get('City \\ Unhoused')) or '-')
-        self.lbl_referred.setText(clean_value(fields.get('Referred by')) or '-')
-        self.lbl_notes.setText(clean_value(fields.get('Notes')) or '-')
-
+        self.profile_view.set_fields(fields)
         self.profile_view.scroll_to_top()
         self.kiosk_stack.setCurrentIndex(1)
-
 
     def return_to_scanner_screen(self):
         self.kiosk_stack.setCurrentIndex(0)
