@@ -11,23 +11,49 @@ env_path = os.path.join(current_dir, 'tests', '.env')
 load_dotenv(env_path)
 
 
-def fetch_low_stock_medicines():
+# Last successful report, returned while Airtable is paused/unreachable so the
+# dashboard does not wait on (or lose) the catalog every time it refreshes.
+_last_low_stock = []
+
+
+def _get_catalog_table():
     """
-    מתחבר לאיירטייבל תוך קריאה מותאמת אישית של קובץ ה-.env מתיקיית ה-tests
+    Prefer the shared connection from airtable_api: it has short 429 retries
+    and feeds sync_manager's cloud pause. Fall back to a direct connection
+    (e.g. when this file is run on its own).
     """
     try:
-        raw_token = os.getenv('AIRTABLE_TOKEN') or config.AIRTABLE_TOKEN
-        raw_base_id = os.getenv('BASE_ID') or config.BASE_ID
+        import airtable_api
+        import sync_manager
+        if not sync_manager.cloud_usable():
+            return None, "paused"
+        if airtable_api.cloud_catalog_table is not None:
+            return airtable_api.cloud_catalog_table, ""
+    except Exception:
+        pass
 
-        if not raw_token or not raw_base_id:
-            print(f"❌ Error: Could not find Airtable credentials in: {env_path}")
-            return []
+    raw_token = os.getenv('AIRTABLE_TOKEN') or config.AIRTABLE_TOKEN
+    raw_base_id = os.getenv('BASE_ID') or config.BASE_ID
+    if not raw_token or not raw_base_id:
+        return None, f"Could not find Airtable credentials in: {env_path}"
+    clean_token = str(raw_token).replace('"', '').replace("'", "").strip()
+    clean_base_id = str(raw_base_id).replace('"', '').replace("'", "").strip()
+    return Api(clean_token).table(clean_base_id, 'Medicines Catalog'), ""
 
-        clean_token = str(raw_token).replace('"', '').replace("'", "").strip()
-        clean_base_id = str(raw_base_id).replace('"', '').replace("'", "").strip()
 
-        api = Api(clean_token)
-        catalog_table = api.table(clean_base_id, 'Medicines Catalog')
+def fetch_low_stock_medicines():
+    """
+    Medicines whose valid quantity is below the catalog minimum.
+    While Airtable is paused (e.g. request limit reached) or fails, returns
+    the last successful result instead of waiting on the cloud.
+    """
+    global _last_low_stock
+    try:
+        catalog_table, problem = _get_catalog_table()
+        if catalog_table is None:
+            if problem != "paused":
+                print(f"❌ Error: {problem}")
+            return list(_last_low_stock)
 
         records = catalog_table.all()
         low_stock_list = []
@@ -52,11 +78,12 @@ def fetch_low_stock_medicines():
                     'Quantity': total_valid
                 })
 
+        _last_low_stock = low_stock_list
         return low_stock_list
 
     except Exception as e:
         print(f"\n❌ Airtable Connection Error: {e}\n")
-        return []
+        return list(_last_low_stock)
 
 
 def show_low_stock_table():

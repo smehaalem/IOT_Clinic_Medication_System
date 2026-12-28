@@ -552,6 +552,7 @@ def stylesheet():
     }}
     QLabel[role="pill"][kind="online"]   {{ color: {C_SUCCESS}; background-color: {C_SUCCESS_SOFT}; border: 1px solid #A7F3D0; }}
     QLabel[role="pill"][kind="offline"]  {{ color: {C_DANGER}; background-color: {C_DANGER_SOFT}; border: 1px solid #FECACA; }}
+    QLabel[role="pill"][kind="warning"]  {{ color: {C_WARNING}; background-color: {C_WARNING_SOFT}; border: 1px solid #FDE68A; }}
     QLabel[role="pill"][kind="checking"] {{ color: {C_MUTED}; background-color: {C_SECONDARY}; border: 1px solid {C_DIVIDER}; }}
 
     /* ---------- Dashboard stat cards ---------- */
@@ -1298,14 +1299,32 @@ class AppBar(QFrame):
         self.user_chip.setVisible(bool(text))
 
     def set_online(self, online):
-        """True / False, or None while the first check is still running."""
+        """
+        True / False, None while the first check is still running, or a state
+        string: "online", "offline", "limited" (Airtable request limit reached)
+        or "error" (Airtable refused the request).
+        """
+        if online is True:
+            online = "online"
+        elif online is False:
+            online = "offline"
+
+        tooltip = ""
         if online is None:
             text, kind = "●  Checking...", "checking"
-        elif online:
+        elif online == "online":
             text, kind = "●  Online", "online"
+        elif online == "limited":
+            text, kind = "●  Airtable limit", "warning"
+            tooltip = ("Airtable has refused requests (request limit reached). "
+                       "Using local data; changes are queued and sync later.")
+        elif online == "error":
+            text, kind = "●  Cloud error", "warning"
+            tooltip = "Airtable refused the request. Using local data; changes are queued."
         else:
             text, kind = "●  Offline", "offline"
         self.status.setText(text)
+        self.status.setToolTip(tooltip)
         self.status.setProperty("kind", kind)
         repolish(self.status)
 

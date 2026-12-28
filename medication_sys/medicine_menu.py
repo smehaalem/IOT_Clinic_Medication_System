@@ -47,14 +47,14 @@ SECTION_NAMES = {
 
 
 class ConnectionChecker(QThread):
-    """Checks whether Airtable is reachable without freezing the UI."""
-    checked = pyqtSignal(bool)
+    """Checks Airtable health without freezing the UI (see sync_manager.cloud_status)."""
+    checked = pyqtSignal(object)
 
     def run(self):
         try:
-            self.checked.emit(bool(sync_manager.has_internet()))
+            self.checked.emit(sync_manager.cloud_status())
         except Exception:
-            self.checked.emit(False)
+            self.checked.emit("offline")
 
 
 class StockStatsLoader(QThread):

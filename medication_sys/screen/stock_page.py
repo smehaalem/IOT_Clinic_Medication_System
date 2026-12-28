@@ -184,7 +184,7 @@ class MedicationManagementPage(QWidget):
         try:
             if getattr(airtable_api, 'stock_table', None) is None:
                 return
-            seen = set()
+            seen = {}
             for r in airtable_api.stock_table.all():
                 fields = r.fields if hasattr(r, 'fields') else r.get('fields', {})
                 name = airtable_api.safe_extract(fields.get("Medicine Name"), str)
@@ -193,14 +193,23 @@ class MedicationManagementPage(QWidget):
                 barcode = airtable_api.clean_barcode_value(
                     fields.get("Barcode lookup") or fields.get("Barcode"))
                 key = barcode or "name:" + name.strip().lower()
-                if key in seen:
-                    continue
-                seen.add(key)
-                self.known_medicines.append({
+                details = {
                     "name": name,
                     "barcode": barcode,
                     "dosage": airtable_api.safe_extract(fields.get("Dosage"), str),
-                })
+                    "category": airtable_api.safe_extract(
+                        fields.get("Category") or fields.get("A Category"), str),
+                    "ingredient": airtable_api.safe_extract(fields.get("Active Ingredient"), str),
+                }
+                if key in seen:
+                    # Fill any detail the first record was missing.
+                    existing = seen[key]
+                    for field_name, value in details.items():
+                        if value and not existing.get(field_name):
+                            existing[field_name] = value
+                    continue
+                seen[key] = details
+                self.known_medicines.append(details)
             self.known_medicines.sort(key=lambda m: m["name"].lower())
         except Exception as e:
             print(f"Error loading known medicines: {e}")
@@ -225,15 +234,53 @@ class MedicationManagementPage(QWidget):
         med = self.known_table.item(item.row(), 0).data(Qt.UserRole)
         if not med:
             return
-        # Same checks as typing/scanning: by barcode when the product has
-        # one, otherwise by medicine name.
+        # Tapping a known medicine means "restock it": open the new-batch
+        # form directly with the fixed product details filled and locked.
         if med["barcode"]:
             self.verification_mode_combo.setCurrentIndex(0)
             self.barcode_input.setText(med["barcode"])
         else:
             self.verification_mode_combo.setCurrentIndex(1)
             self.barcode_input.setText(med["name"])
-        self.check_input_source()
+        self.open_restock_form(med)
+
+    def find_known_medicine(self, barcode="", name=""):
+        """Product details from the loaded list, by barcode or (no barcode) by name."""
+        barcode = str(barcode or "").strip()
+        wanted = str(name or "").strip().lower()
+        for med in self.known_medicines:
+            if barcode and med["barcode"] == barcode:
+                return med
+            if not barcode and wanted and med["name"].strip().lower() == wanted:
+                return med
+        return None
+
+    def open_restock_form(self, med):
+        """
+        New batch of an existing medicine: name, barcode, category, ingredient
+        and strength are copied and locked; only batch number, expiry date and
+        pill count are entered.
+        """
+        self.existing_record_id = None
+        for widget, value in (
+            (self.name_input, med.get("name", "")),
+            (self.barcode_display, med.get("barcode") or "No barcode"),
+            (self.category_input, med.get("category", "")),
+            (self.ingredient_input, med.get("ingredient", "")),
+            (self.dosage_input, med.get("dosage", "")),
+        ):
+            widget.setText(str(value or ""))
+            widget.setEnabled(False)
+
+        self.batch_input.clear()
+        self.batch_input.setEnabled(True)
+        self.expiry_input.setDate(QDate.currentDate())
+        self.quantity_input.setValue(1)
+
+        self.form_title.setText(f"Restock: {med.get('name', '')}  (enter batch, expiry and pills)")
+        self.submit_med_btn.setText("Add New Batch to Stock")
+        self.internal_stack.setCurrentIndex(1)
+        self.focus_field(self.batch_input)
 
     def update_scan_placeholder(self):
         """ يغير التعليمات والنصوص بناءً على خيار المستخدم (اسم أو باركود) """
@@ -264,6 +311,10 @@ class MedicationManagementPage(QWidget):
         self.ingredient_input = QLineEdit()
         self.dosage_input = QLineEdit()
         self.batch_input = QLineEdit()
+        self.batch_input.setPlaceholderText("Batch number printed on the box")
+        # Shown for reference; the barcode itself comes from the scan/search box.
+        self.barcode_display = QLineEdit()
+        self.barcode_display.setReadOnly(True)
 
         self.expiry_input = QDateEdit()
         self.expiry_input.setCalendarPopup(True)
@@ -275,6 +326,7 @@ class MedicationManagementPage(QWidget):
         # Two columns so the whole form fits without scrolling.
         fields_grid, _ = theme.form_grid([
             ("Medicine Name", self.name_input),
+            ("Barcode", self.barcode_display),
             ("Category", self.category_input),
             ("Active Pharmaceutical Ingredient", self.ingredient_input),
             ("Dosage Strength (mg/ml)", self.dosage_input),
@@ -283,6 +335,7 @@ class MedicationManagementPage(QWidget):
             ("Pills Count (Quantity)", self.quantity_input),
         ])
         form_layout.addLayout(fields_grid)
+        self.batch_input.returnPressed.connect(lambda: self.focus_field(self.expiry_input))
         form_layout.addStretch()
 
         self.submit_med_btn = QPushButton("Commit New Stock to Cloud")
@@ -313,6 +366,26 @@ class MedicationManagementPage(QWidget):
             # إذا اخترنا البحث باسم الدواء لعدم وجود غلاف باركود
             self.check_by_medicine_name(med_name=search_val)
 
+    def _details_for_new_batch(self, batch):
+        """Product details for a new batch, from the list or the batch's record."""
+        barcode = self.barcode_input.text().strip() if self.verification_mode_combo.currentIndex() == 0 else ""
+        known = self.find_known_medicine(barcode, batch.get("medicine_name", ""))
+        if known:
+            return known
+        fields = {}
+        try:
+            record = airtable_api.stock_table.get(batch["id"]) or {}
+            fields = record.get("fields", {}) if isinstance(record, dict) else dict(record.fields or {})
+        except Exception as e:
+            print(f"Could not read batch details: {e}")
+        return {
+            "name": airtable_api.safe_extract(fields.get("Medicine Name") or batch.get("medicine_name"), str),
+            "barcode": barcode,
+            "category": airtable_api.safe_extract(fields.get("Category") or fields.get("A Category"), str),
+            "ingredient": airtable_api.safe_extract(fields.get("Active Ingredient"), str),
+            "dosage": airtable_api.safe_extract(fields.get("Dosage"), str),
+        }
+
     def check_by_medicine_name(self, med_name):
         """ فحص ذكي في Airtable عن طريق اسم الدواء وملء البيانات تلقائياً """
         try:
@@ -341,11 +414,14 @@ class MedicationManagementPage(QWidget):
                         record = airtable_api.stock_table.get(self.existing_record_id)
                         fields = record.get('fields', {})
 
+                        self.barcode_display.setText(
+                            airtable_api.extract_real_barcode(fields) or "No barcode")
                         self.name_input.setText(str(fields.get("Medicine Name", "")))
                         self.name_input.setEnabled(True)
-                        self.category_input.setText(str(fields.get("Category", "")))
+                        self.category_input.setText(str(fields.get("Category") or fields.get("A Category") or ""))
                         self.category_input.setEnabled(True)
                         self.ingredient_input.setText(str(fields.get("Active Ingredient", "")))
+                        self.ingredient_input.setEnabled(True)
                         self.dosage_input.setText(str(fields.get("Dosage", "")))
                         self.dosage_input.setEnabled(True)
 
@@ -360,34 +436,11 @@ class MedicationManagementPage(QWidget):
                         self.focus_field(self.quantity_input)
 
                     elif dialog.action_type == "new":
-                        self.existing_record_id = None
-                        first_batch = existing_batches[0]
-
-                        self.name_input.setText(str(first_batch.get("medicine_name", "")))
-                        self.name_input.setEnabled(False)
-
-                        record = airtable_api.stock_table.get(first_batch["id"])
-                        fields = record.get('fields', {})
-
-                        self.category_input.setText(str(fields.get("Category", "")))
-                        self.category_input.setEnabled(False)
-                        self.ingredient_input.setText(str(fields.get("Active Ingredient", "")))
-                        self.ingredient_input.setEnabled(False)
-                        self.dosage_input.setText(str(fields.get("Dosage", "")))
-                        self.dosage_input.setEnabled(False)
-
-                        self.batch_input.clear()
-                        self.batch_input.setEnabled(True)
-                        self.expiry_input.setDate(QDate.currentDate())
-                        self.quantity_input.setValue(1)
-
-                        self.form_title.setText("Register New Product Batch (Smart Fill)")
-                        self.submit_med_btn.setText("Commit New Stock to Cloud")
-                        self.internal_stack.setCurrentIndex(1)
-                        self.focus_field(self.batch_input)
+                        self.open_restock_form(self._details_for_new_batch(existing_batches[0]))
             else:
                 # إذا كان الدواء جديد كلياً وبدون باركود
                 self.existing_record_id = None
+                self.barcode_display.setText("No barcode")
                 self.name_input.setText(med_name)
                 self.name_input.setEnabled(True)
                 self.category_input.clear()
@@ -424,11 +477,14 @@ class MedicationManagementPage(QWidget):
                         record = airtable_api.stock_table.get(self.existing_record_id)
                         fields = record.get('fields', {})
 
+                        self.barcode_display.setText(
+                            airtable_api.extract_real_barcode(fields) or "No barcode")
                         self.name_input.setText(str(fields.get("Medicine Name", "")))
                         self.name_input.setEnabled(True)
-                        self.category_input.setText(str(fields.get("Category", "")))
+                        self.category_input.setText(str(fields.get("Category") or fields.get("A Category") or ""))
                         self.category_input.setEnabled(True)
                         self.ingredient_input.setText(str(fields.get("Active Ingredient", "")))
+                        self.ingredient_input.setEnabled(True)
                         self.dosage_input.setText(str(fields.get("Dosage", "")))
                         self.dosage_input.setEnabled(True)
 
@@ -443,33 +499,13 @@ class MedicationManagementPage(QWidget):
                         self.focus_field(self.quantity_input)
 
                     elif dialog.action_type == "new":
-                        self.existing_record_id = None
-                        first_batch = existing_batches[0]
-
-                        self.name_input.setText(str(first_batch.get("medicine_name", "")))
-                        self.name_input.setEnabled(False)
-
-                        record = airtable_api.stock_table.get(first_batch["id"])
-                        fields = record.get('fields', {})
-
-                        self.category_input.setText(str(fields.get("Category", "")))
-                        self.category_input.setEnabled(False)
-                        self.ingredient_input.setText(str(fields.get("Active Ingredient", "")))
-                        self.ingredient_input.setEnabled(False)
-                        self.dosage_input.setText(str(fields.get("Dosage", "")))
-                        self.dosage_input.setEnabled(False)
-
-                        self.batch_input.clear()
-                        self.batch_input.setEnabled(True)
-                        self.expiry_input.setDate(QDate.currentDate())
-                        self.quantity_input.setValue(1)
-
-                        self.form_title.setText("Register New Product Batch (Smart Fill)")
-                        self.submit_med_btn.setText("Commit New Stock to Cloud")
-                        self.internal_stack.setCurrentIndex(1)
-                        self.focus_field(self.batch_input)
+                        self.open_restock_form(self._details_for_new_batch(existing_batches[0]))
+            elif self.find_known_medicine(barcode=barcode):
+                # Known product whose batches are all empty: still a restock.
+                self.open_restock_form(self.find_known_medicine(barcode=barcode))
             else:
                 self.existing_record_id = None
+                self.barcode_display.setText(barcode)
                 self.name_input.clear()
                 self.name_input.setEnabled(True)
                 self.category_input.clear()
@@ -537,6 +573,7 @@ class MedicationManagementPage(QWidget):
 
     def clear_all_fields(self, refresh=True):
         self.barcode_input.clear()
+        self.barcode_display.clear()
         self.name_input.clear()
         self.name_input.setEnabled(True)
         self.ingredient_input.clear()

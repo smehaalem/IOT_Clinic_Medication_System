@@ -118,6 +118,15 @@ def dispense_medication_to_patient(barcode, record_id, pills_to_dispense, staff_
     current_pills = int(fields.get("Current Pills Count", 0))
     initial_pills = int(fields.get("Initial Pills Count", 1))
 
+    # Hard safety rule: never dispense an expired batch.
+    expiry_text = str(airtable_api.safe_extract(fields.get("Expiry Date"), str) or "")[:10]
+    try:
+        if expiry_text and datetime.strptime(expiry_text, "%Y-%m-%d").date() < datetime.now().date():
+            print(f"❌ Dispense Failed: batch {record_id} expired on {expiry_text}")
+            return {"success": False, "message": f"This batch expired on {expiry_text} and cannot be dispensed."}
+    except ValueError:
+        pass  # no usable expiry date recorded
+
     if current_pills < int(pills_to_dispense):
         print(f"❌ Dispense Failed: Insufficient stock. Available: {current_pills}, Requested: {pills_to_dispense}")
         return {"success": False, "message": f"Insufficient stock. Only {current_pills} left."}

@@ -331,48 +331,8 @@ class DispenseMedicationPage(QWidget):
                                     f"No medication records found matching: {barcode or medicine_name}")
                 return
             self.loaded_batches.sort(key=lambda b: str(b["expiry_date"]))
-
             self.med_name_title.setText(str(self.loaded_batches[0]['medicine_name']))
-            total_pills = sum(int(b['current_quantity']) for b in self.loaded_batches)
-            self.total_stock_lbl.setText(
-                f"{total_pills} pills available in {len(self.loaded_batches)} batch(es). "
-                "Tick batches to choose them yourself, or leave all unticked for automatic FIFO.")
-
-            for idx, b in enumerate(self.loaded_batches):
-                self.batch_table.insertRow(idx)
-
-                chk_widget = QWidget()
-                chk_layout = QHBoxLayout(chk_widget)
-                chk_layout.setContentsMargins(0, 0, 0, 0)
-                chk_layout.setAlignment(Qt.AlignCenter)
-                chk = QCheckBox()
-                chk_layout.addWidget(chk)
-                self.batch_table.setCellWidget(idx, 0, chk_widget)
-
-                batch_item = QTableWidgetItem(str(b['batch_number']))
-                expiry_item = QTableWidgetItem(str(b['expiry_date']))
-                qty_item = QTableWidgetItem(str(b['current_quantity']))
-                # Honest status: an expired batch is labelled Expired (red),
-                # whatever its position in the FIFO order.
-                left = days_until(b['expiry_date'])
-                if left is not None and left < 0:
-                    status_text, status_colour = "Expired", theme.C_DANGER
-                elif idx == 0:
-                    status_text, status_colour = "Expires first", theme.C_WARNING
-                else:
-                    status_text, status_colour = "In stock", theme.C_SUCCESS
-                status_item = QTableWidgetItem(status_text)
-                status_font = status_item.font()
-                status_font.setBold(True)
-                status_item.setFont(status_font)
-                status_item.setForeground(QColor(status_colour))
-
-                batch_item.setData(Qt.UserRole, b)
-
-                self.batch_table.setItem(idx, 1, batch_item)
-                self.batch_table.setItem(idx, 2, expiry_item)
-                self.batch_table.setItem(idx, 3, qty_item)
-                self.batch_table.setItem(idx, 4, status_item)
+            self.render_batches()
 
             self.internal_stack.setCurrentIndex(1)
             self.quantity_input.clear()
@@ -380,6 +340,72 @@ class DispenseMedicationPage(QWidget):
 
         except Exception as e:
             print(f"Error packing selection grid tables: {e}")
+
+    @staticmethod
+    def is_expired(batch):
+        """True when the batch's expiry date is before today (never dispensable)."""
+        left = days_until(batch.get("expiry_date"))
+        return left is not None and left < 0
+
+    def render_batches(self):
+        """(Re)draw the batch table and totals from self.loaded_batches."""
+        self.batch_table.setRowCount(0)
+
+        usable = [b for b in self.loaded_batches if not self.is_expired(b)]
+        expired = [b for b in self.loaded_batches if self.is_expired(b)]
+        usable_pills = sum(int(b['current_quantity']) for b in usable)
+        expired_pills = sum(int(b['current_quantity']) for b in expired)
+
+        summary = f"{usable_pills} pills available in {len(usable)} batch(es)."
+        if expired:
+            summary += (f" {expired_pills} expired pill(s) in {len(expired)} batch(es) "
+                        "are blocked and cannot be dispensed.")
+        summary += " Tick batches to choose them yourself, or leave all unticked for automatic FIFO."
+        self.total_stock_lbl.setText(summary)
+
+        first_usable_shown = False
+        for idx, b in enumerate(self.loaded_batches):
+            self.batch_table.insertRow(idx)
+            expired_batch = self.is_expired(b)
+
+            chk_widget = QWidget()
+            chk_layout = QHBoxLayout(chk_widget)
+            chk_layout.setContentsMargins(0, 0, 0, 0)
+            chk_layout.setAlignment(Qt.AlignCenter)
+            chk = QCheckBox()
+            # Expired batches cannot be selected at all.
+            chk.setEnabled(not expired_batch)
+            if expired_batch:
+                chk.setToolTip("Expired - cannot be dispensed")
+            chk_layout.addWidget(chk)
+            self.batch_table.setCellWidget(idx, 0, chk_widget)
+
+            batch_item = QTableWidgetItem(str(b['batch_number']))
+            expiry_item = QTableWidgetItem(str(b['expiry_date']))
+            qty_item = QTableWidgetItem(str(b['current_quantity']))
+            if expired_batch:
+                status_text, status_colour = "Expired", theme.C_DANGER
+            elif not first_usable_shown:
+                status_text, status_colour = "Expires first", theme.C_WARNING
+                first_usable_shown = True
+            else:
+                status_text, status_colour = "In stock", theme.C_SUCCESS
+            status_item = QTableWidgetItem(status_text)
+            status_font = status_item.font()
+            status_font.setBold(True)
+            status_item.setFont(status_font)
+            status_item.setForeground(QColor(status_colour))
+
+            if expired_batch:
+                for item in (batch_item, expiry_item, qty_item):
+                    item.setForeground(QColor(theme.C_DISABLED_TEXT))
+
+            batch_item.setData(Qt.UserRole, b)
+
+            self.batch_table.setItem(idx, 1, batch_item)
+            self.batch_table.setItem(idx, 2, expiry_item)
+            self.batch_table.setItem(idx, 3, qty_item)
+            self.batch_table.setItem(idx, 4, status_item)
 
     # =====================================================================
     # 🧠 HYBRID FIFO ALLOCATION ENGINE
@@ -402,11 +428,27 @@ class DispenseMedicationPage(QWidget):
                         selected_batches.append(batch_data)
 
             is_explicit_mode = len(selected_batches) > 0
-            pool_to_calculate = selected_batches if is_explicit_mode else self.loaded_batches
+
+            # Hard safety rule: expired stock is never dispensed.
+            expired_selected = [b for b in selected_batches if self.is_expired(b)]
+            if expired_selected:
+                QMessageBox.critical(
+                    self, "Expired Medicine",
+                    "These batches are expired and cannot be dispensed:\n\n"
+                    + "\n".join(f"• Batch {b['batch_number']} (expired {b['expiry_date']})"
+                                for b in expired_selected))
+                return
+
+            source = selected_batches if is_explicit_mode else self.loaded_batches
+            pool_to_calculate = [b for b in source if not self.is_expired(b)]
+            if not pool_to_calculate:
+                QMessageBox.critical(self, "Expired Medicine",
+                                     "All stock of this medicine is expired. Nothing can be dispensed.")
+                return
 
             total_available_in_pool = sum(int(b["current_quantity"]) for b in pool_to_calculate)
             if requested_qty > total_available_in_pool:
-                pool_name = "the selected boxes" if is_explicit_mode else "total active stock"
+                pool_name = "the selected boxes" if is_explicit_mode else "non-expired stock"
                 QMessageBox.critical(self, "Insufficient Stock Count",
                                      f"Requested {requested_qty} pills, but {pool_name} only contains {total_available_in_pool} available!")
                 return
@@ -438,17 +480,36 @@ class DispenseMedicationPage(QWidget):
                                            QMessageBox.Yes | QMessageBox.No)
             if confirm != QMessageBox.Yes: return
 
+            new_counts = {}
             for plan in execution_plan:
                 new_qty = plan["old_qty"] - plan["drawn"]
                 airtable_api.update_medication_quantity(plan["id"], new_qty)
+                new_counts[plan["id"]] = new_qty
 
             log_note = "Explicit Batch Multi-Select Draw" if is_explicit_mode else "Full-pool Automatic FIFO Draw"
             airtable_api.log_transaction("DISPENSE", self.scanned_barcode, self.user_full_name, requested_qty, log_note)
 
+            # Show the new counts right here (e.g. 90 -> 60) instead of leaving
+            # the page. Empty batches drop out of the list.
+            for batch in self.loaded_batches:
+                if batch["id"] in new_counts:
+                    batch["current_quantity"] = new_counts[batch["id"]]
+            self.loaded_batches = [b for b in self.loaded_batches if int(b["current_quantity"]) > 0]
+            for med in self.all_cached_inventory:
+                if med["id"] in new_counts:
+                    med["qty"] = new_counts[med["id"]]
+            self.all_cached_inventory = [m for m in self.all_cached_inventory if m["qty"] > 0]
+
+            self.quantity_input.clear()
+            if self.loaded_batches:
+                self.render_batches()
+            else:
+                self.batch_table.setRowCount(0)
+                self.total_stock_lbl.setText("No stock left for this medicine.")
+
             QMessageBox.information(self, "Transaction Approved",
-                                    f"Successfully processed {requested_qty} pills using Hybrid Allocation.")
-            self.preload_inventory_cache()
-            self.clear_page()
+                                    f"Dispensed {requested_qty} pills. The table now shows the updated counts.")
+            self.quantity_input.setFocus(Qt.OtherFocusReason)
 
         except ValueError:
             QMessageBox.warning(self, "Data Type Error", "Please enter a valid integer for required count.")

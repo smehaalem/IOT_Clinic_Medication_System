@@ -28,7 +28,6 @@ cloud_stock_table = None
 cloud_history_table = None
 cloud_catalog_table = None
 users_table = None
-mock_patients_table = None
 
 
 # =====================================================================
@@ -37,7 +36,29 @@ mock_patients_table = None
 try:
     if Api is None:
         raise RuntimeError("pyairtable package is not installed")
-    cloud_airtable_api = Api(config.AIRTABLE_TOKEN)
+    # Same 429 retries as pyairtable's default, but once retries run out the
+    # final 429 response is returned (then raised as HTTPError by pyairtable)
+    # instead of a bare RetryError - so the hook below can see its status.
+    try:
+        from pyairtable.api.retrying import retry_strategy as _retry_strategy
+        cloud_airtable_api = Api(
+            config.AIRTABLE_TOKEN,
+            retry_strategy=_retry_strategy(
+                total=2,  # sync_manager pauses the cloud after a 429, so long retry chains only freeze the UI
+                raise_on_status=False,
+                respect_retry_after_header=False,
+            ),
+        )
+    except ImportError:
+        cloud_airtable_api = Api(config.AIRTABLE_TOKEN)
+    # Remember every Airtable HTTP status so the status badge can tell
+    # "reachable" apart from "reachable but refusing requests" (e.g. 429).
+    cloud_airtable_api.session.hooks["response"].append(
+        lambda response, *args, **kwargs: sync_manager.record_cloud_response(
+            response.status_code,
+            response.text if response.status_code == 429 else "",
+        )
+    )
     cloud_stock_table = cloud_airtable_api.table(config.BASE_ID, config.TABLE_AVAILABLE_STOCK)
     cloud_history_table = cloud_airtable_api.table(config.BASE_ID, config.TABLE_DISPENSED_HISTORY)
 
@@ -52,10 +73,12 @@ try:
     )
 
     users_table = cloud_airtable_api.table(config.BASE_ID, config.TABLE_SYSTEM_USERS)
-    mock_patients_table = cloud_airtable_api.table(config.BASE_ID, config.TABLE_SYSTEM_MOCK)
     print("Airtable cloud connection object initialized.")
 except Exception as e:
     print(f"Error initializing Airtable connection object: {e}")
+
+# Patient data lives in the separate CLINIC Airtable base and is READ-ONLY.
+# It is accessed only through Clinic/patient_repository.py, never from here.
 
 
 # =====================================================================
@@ -134,11 +157,11 @@ def _record_id(record):
 
 
 def _cloud_available():
-    return cloud_stock_table is not None and sync_manager.has_internet()
+    return cloud_stock_table is not None and sync_manager.cloud_usable()
 
 
 def _history_cloud_available():
-    return cloud_history_table is not None and sync_manager.has_internet()
+    return cloud_history_table is not None and sync_manager.cloud_usable()
 
 
 def _looks_like_local_id(record_id):
@@ -177,7 +200,7 @@ class HybridStockTable:
         self.cloud_table = cloud_table
 
     def all(self, formula=None, **kwargs):
-        if self.cloud_table is not None and sync_manager.has_internet():
+        if self.cloud_table is not None and sync_manager.cloud_usable():
             try:
                 sync_pending_operations(silent=True)
                 if formula is not None:
@@ -193,7 +216,7 @@ class HybridStockTable:
         return _filter_local_stock_records(formula)
 
     def get(self, record_id, **kwargs):
-        if self.cloud_table is not None and sync_manager.has_internet() and not _looks_like_local_id(record_id):
+        if self.cloud_table is not None and sync_manager.cloud_usable() and not _looks_like_local_id(record_id):
             try:
                 record = self.cloud_table.get(record_id, **kwargs)
                 if record:
@@ -206,7 +229,7 @@ class HybridStockTable:
 
     def create(self, fields, typecast=True, **kwargs):
         fields = dict(fields or {})
-        if self.cloud_table is not None and sync_manager.has_internet():
+        if self.cloud_table is not None and sync_manager.cloud_usable():
             try:
                 sync_pending_operations(silent=True)
                 created = self.cloud_table.create(fields, typecast=typecast, **kwargs)
@@ -223,7 +246,7 @@ class HybridStockTable:
         fields = dict(fields or {})
         local_record = local_db.update_medicine_fields(record_id, fields, dirty=1)
 
-        if self.cloud_table is not None and sync_manager.has_internet() and not _looks_like_local_id(record_id):
+        if self.cloud_table is not None and sync_manager.cloud_usable() and not _looks_like_local_id(record_id):
             try:
                 sync_pending_operations(silent=True)
                 updated = self.cloud_table.update(record_id, fields, typecast=typecast, **kwargs)
@@ -238,7 +261,7 @@ class HybridStockTable:
 
     def delete(self, record_id, **kwargs):
         local_db.delete_medicine_record(record_id, dirty=1)
-        if self.cloud_table is not None and sync_manager.has_internet() and not _looks_like_local_id(record_id):
+        if self.cloud_table is not None and sync_manager.cloud_usable() and not _looks_like_local_id(record_id):
             try:
                 sync_pending_operations(silent=True)
                 self.cloud_table.delete(record_id, **kwargs)
@@ -266,7 +289,7 @@ class HybridHistoryTable:
             synced=0,
         )
 
-        if self.cloud_table is not None and sync_manager.has_internet():
+        if self.cloud_table is not None and sync_manager.cloud_usable():
             try:
                 sync_pending_operations(silent=True)
                 created = self.cloud_table.create(fields, typecast=typecast, **kwargs)
@@ -278,7 +301,7 @@ class HybridHistoryTable:
         return {"id": f"local_history_{local_history_id}", "fields": fields}
 
     def all(self, **kwargs):
-        if self.cloud_table is not None and sync_manager.has_internet():
+        if self.cloud_table is not None and sync_manager.cloud_usable():
             try:
                 return self.cloud_table.all(**kwargs)
             except Exception as e:
@@ -288,27 +311,6 @@ class HybridHistoryTable:
 
 stock_table = HybridStockTable(cloud_stock_table)
 history_table = HybridHistoryTable(cloud_history_table)
-
-
-# =====================================================================
-# Patient mock table function - stays online only by request
-# =====================================================================
-def assign_mock_data_to_patient(new_patient_id):
-    try:
-        if mock_patients_table is None:
-            raise RuntimeError("Mock patients table is not initialized")
-        formula = "{Personal ID} = '0'"
-        available_records = mock_patients_table.all(formula=formula)
-        if not available_records:
-            print("No available mock records left with Personal ID = '0'.")
-            return None
-        chosen_record = random.choice(available_records)
-        record_id = chosen_record["id"] if isinstance(chosen_record, dict) else chosen_record.id
-        updated_record = mock_patients_table.update(record_id, {"Personal ID": str(new_patient_id)})
-        return _record_fields(updated_record)
-    except Exception as e:
-        print(f"Error assigning mock data in Airtable: {e}")
-        raise e
 
 
 # =====================================================================
@@ -331,7 +333,7 @@ def sync_medicine_to_catalog(
     "Name" field. New stock rows are therefore mirrored into the catalog so
     they do not appear as Unknown.
     """
-    if cloud_catalog_table is None or not sync_manager.has_internet():
+    if cloud_catalog_table is None or not sync_manager.cloud_usable():
         return None
 
     clean_name = str(medicine_name or "").strip()
@@ -554,7 +556,7 @@ def delete_medication_record(record_id):
 # =====================================================================
 def get_all_users():
     try:
-        if users_table is not None and sync_manager.has_internet():
+        if users_table is not None and sync_manager.cloud_usable():
             records = users_table.all()
             user_list = []
             for record in records:
@@ -685,12 +687,12 @@ def get_pending_sync_count():
 
 
 def is_cloud_online():
-    return sync_manager.has_internet(force=True)
+    return sync_manager.cloud_usable(force=True)
 
 
 def refresh_local_stock_from_cloud():
     """Manual full stock download from Airtable into SQLite."""
-    if cloud_stock_table is None or not sync_manager.has_internet(force=True):
+    if cloud_stock_table is None or not sync_manager.cloud_usable(force=True):
         return 0
     records = cloud_stock_table.all()
     for record in records:

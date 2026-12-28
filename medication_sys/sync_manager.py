@@ -95,6 +95,74 @@ def has_internet(force=False):
 
 
 # =====================================================================
+# Cloud health (passive)
+# =====================================================================
+# has_internet() only proves the Airtable host is reachable. Airtable can still
+# refuse every request (e.g. 429 monthly billing limit, bad token). Polling for
+# that would itself burn API quota, so instead we remember the HTTP status of
+# the requests the app already makes. Fed by a response hook in airtable_api.
+_last_cloud_status = None
+
+# After Airtable answers 429, skip the cloud entirely for a while and work from
+# SQLite. Without this every single operation waits through pyairtable's 429
+# retries before falling back, which makes the whole app feel frozen.
+# The monthly billing limit will not clear soon, so it gets a long pause;
+# the ordinary 5 requests/second rate limit clears almost immediately.
+BILLING_LIMIT_COOLDOWN_SECONDS = 600.0
+RATE_LIMIT_COOLDOWN_SECONDS = 30.0
+_cloud_paused_until = 0.0
+
+
+def record_cloud_response(status_code, body=""):
+    global _last_cloud_status, _cloud_paused_until
+    with _state_lock:
+        _last_cloud_status = status_code
+        if status_code == 429:
+            pause = (BILLING_LIMIT_COOLDOWN_SECONDS
+                     if "BILLING_LIMIT" in str(body or "")
+                     else RATE_LIMIT_COOLDOWN_SECONDS)
+            _cloud_paused_until = time.monotonic() + pause
+        elif status_code is not None and status_code < 400:
+            _cloud_paused_until = 0.0
+
+
+def cloud_paused():
+    """True while Airtable is being skipped after a 429."""
+    with _state_lock:
+        return time.monotonic() < _cloud_paused_until
+
+
+def cloud_usable(force=False):
+    """
+    True when cloud calls should be attempted: the Airtable host is reachable
+    and we are not in a post-429 pause. Use this (not has_internet) before
+    medicine-base Airtable calls.
+    """
+    if cloud_paused():
+        return False
+    return has_internet(force=force)
+
+
+def cloud_status():
+    """
+    Overall state for the status badge:
+    "offline" - Airtable host unreachable
+    "limited" - Airtable answered 429 (rate / monthly limit), local data in use
+    "error"   - Airtable answered another error (e.g. 401/403/5xx)
+    "online"  - reachable and the last Airtable request succeeded (or none yet)
+    """
+    if not has_internet():
+        return "offline"
+    with _state_lock:
+        status = _last_cloud_status
+    if status == 429:
+        return "limited"
+    if status is not None and status >= 400:
+        return "error"
+    return "online"
+
+
+# =====================================================================
 # Error helpers
 # =====================================================================
 def _is_connection_error(error):
@@ -203,7 +271,7 @@ def sync_pending_changes(cloud_stock_table=None, cloud_history_table=None):
         if not operations:
             return 0, 0
 
-        if not has_internet():
+        if not cloud_usable():
             return 0, local_db.pending_count()
 
         success = 0
